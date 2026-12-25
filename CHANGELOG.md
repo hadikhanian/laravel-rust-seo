@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.2.0 — 2026-12-25
+
+### Added
+
+- `AsyncSitemapSource`, `BoxFuture`, `SeoRegistry::async_sitemap_source`, and `SeoRegistry::build_sitemap_async`; the `/sitemap.xml` route, chunk route, `seo:sitemap`, and `seo:audit` await sync and async sitemap sources together.
+- Shared `OnceLock` snapshot caches on `SeoRegistry` for effective config, `robots.txt`, ARD JSON, WebMCP JSON, the agent skills index (with precomputed `SKILL.md` bytes and SHA-256 digests), and `llms.txt` / `llms-full.txt`. Clones share the warm cache and every mutation resets it; `cache_id()` exposes the cache identity.
+- Request-scoped page headers: `SeoDocument::apply()` stores `http_headers()` in hidden context under `laravel_seo:request_headers`, and the optional HTTP headers middleware applies page-specific `X-Robots-Tag` and `Link` headers without overwriting headers already set on the response, falling back to global defaults only when no `SeoDocument` ran.
+- `LaravelIndexNowTransport` backed by `laravel::http::client` with a configurable timeout (10 seconds by default), plus `IndexNowClient::with_laravel_http(config)` and `with_laravel_http_timeout`. `200`/`202` succeed, `400`/`403`/`422` return `Error::Validation`, and `5xx`, timeouts, and network failures return `Error::Io`.
+- `SeoConfig::from_env(env: &Env)` reading `SEO_SITE_NAME`, `SEO_BASE_URL`, `SEO_TITLE_TEMPLATE`, `SEO_DEFAULT_DESCRIPTION`, `SEO_ROBOTS_PRESET`, `SEO_ENABLE_ROBOTS`, `SEO_ENABLE_SITEMAP`, `SEO_ENABLE_ARD`, `SEO_ENABLE_AGENT_SKILLS`, `SEO_ENABLE_WEBMCP`, `SEO_ENABLE_LLMS`, `SEO_ENABLE_INDEXNOW`, `SEO_HTTP_HEADERS`, `SEO_USE_WEB_MIDDLEWARE`, and (with the `indexnow` feature) `SEO_INDEXNOW_KEY`, `SEO_INDEXNOW_HOST`, and `SEO_INDEXNOW_KEY_LOCATION`. `SeoServiceProvider::config()` uses it with `APP_NAME` / `"Laravel"` fallback.
+- `MarkdownPageResolver` and the `markdown_for_agents` middleware for `Accept: text/markdown` negotiation, serving registered page Markdown or falling back to `llms-full.txt`, with `Content-Type: text/markdown; charset=utf-8`, `Vary: Accept`, `x-markdown-tokens`, optional `Content-Signal`, and `Vary: Accept` on normal responses.
+- `Node::try_set` and `Node::try_push` returning `Error::Serialization(String)` on serialization failure while `set` and `push` keep their lenient logging behavior.
+- `RobotsPolicy::content_signal()` exposing the `Content-Signal` configured for the `*` group.
+- Tests for async sitemap sources, cache sharing and invalidation, per-page HTTP headers and manual header preservation, `LaravelIndexNowTransport` with `laravel::http::client::fake()`, `SeoConfig::from_env`, the `markdown_for_agents` middleware, and `Node::try_set` / `try_push`.
+
+### Changed
+
+- `Error::Serialization` now carries a `String` message and converts from `serde_json::Error`.
+- Version bumped to `0.2.0`.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

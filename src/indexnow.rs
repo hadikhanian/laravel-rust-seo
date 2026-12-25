@@ -3,6 +3,7 @@
 //! Enabled by the `indexnow` feature.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use url::Url;
@@ -372,11 +373,129 @@ impl IndexNowTransport for IndexNowFake {
     }
 }
 
+/// The default `LaravelIndexNowTransport` timeout.
+const DEFAULT_INDEXNOW_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A [`IndexNowTransport`] backed by `laravel::http::client`.
+///
+/// Bulk submissions use `POST` with the JSON payload; single submissions use
+/// `GET` with the built single-URL request. `200` and `202` responses are
+/// treated as success, validation statuses (`400`, `403`, `422`) return
+/// [`Error::Validation`], and server errors (`5xx`), timeouts, and network
+/// failures return [`Error::Io`].
+#[derive(Debug, Clone)]
+pub struct LaravelIndexNowTransport {
+    timeout: Duration,
+}
+
+impl Default for LaravelIndexNowTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LaravelIndexNowTransport {
+    /// Creates a transport with a 10-second timeout.
+    pub fn new() -> Self {
+        Self {
+            timeout: DEFAULT_INDEXNOW_TIMEOUT,
+        }
+    }
+
+    /// Sets the per-request timeout.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The configured per-request timeout.
+    pub fn timeout_duration(&self) -> Duration {
+        self.timeout
+    }
+}
+
+impl IndexNowTransport for LaravelIndexNowTransport {
+    async fn submit(&self, submission: &IndexNowSubmission) -> Result<IndexNowResponse> {
+        let response = laravel::http::client::post(submission.endpoint.as_str())
+            .timeout(laravel::time::ExactDuration::from(self.timeout))
+            .json(submission)
+            .await
+            .map_err(map_indexnow_client_error)?;
+        let status = response.status().as_u16();
+        let body = response.text().into_owned();
+        map_indexnow_status(status, body)
+    }
+
+    async fn submit_single(&self, _url: &str, request_url: &str) -> Result<IndexNowResponse> {
+        let response = laravel::http::client::get(request_url)
+            .timeout(laravel::time::ExactDuration::from(self.timeout))
+            .await
+            .map_err(map_indexnow_client_error)?;
+        let status = response.status().as_u16();
+        let body = response.text().into_owned();
+        map_indexnow_status(status, body)
+    }
+}
+
+fn map_indexnow_client_error(error: laravel::http::client::Error) -> Error {
+    if error.is_timeout() {
+        return Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("IndexNow request timed out: {error}"),
+        ));
+    }
+    Error::Io(std::io::Error::other(format!(
+        "IndexNow request failed: {error}"
+    )))
+}
+
+fn map_indexnow_status(status: u16, body: String) -> Result<IndexNowResponse> {
+    let summary = || {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!(": {trimmed}")
+        }
+    };
+    match status {
+        200..=299 => Ok(IndexNowResponse {
+            status,
+            body: (!body.trim().is_empty()).then_some(body),
+        }),
+        400 | 403 | 422 => Err(Error::Validation(format!(
+            "IndexNow rejected the request with status {status}{}",
+            summary()
+        ))),
+        500..=599 => Err(Error::Io(std::io::Error::other(format!(
+            "IndexNow server error with status {status}{}",
+            summary()
+        )))),
+        other => Err(Error::Validation(format!(
+            "IndexNow returned unexpected status {other}{}",
+            summary()
+        ))),
+    }
+}
+
 /// An IndexNow client that batches submissions and delegates to a transport.
 #[derive(Debug, Clone)]
 pub struct IndexNowClient<T: IndexNowTransport> {
     config: IndexNowConfig,
     transport: T,
+}
+
+impl IndexNowClient<LaravelIndexNowTransport> {
+    /// Creates a client backed by `laravel::http::client` with the default
+    /// 10-second timeout.
+    pub fn with_laravel_http(config: IndexNowConfig) -> Self {
+        Self::new(config, LaravelIndexNowTransport::new())
+    }
+
+    /// Creates a client backed by `laravel::http::client` with a custom timeout.
+    pub fn with_laravel_http_timeout(config: IndexNowConfig, timeout: Duration) -> Self {
+        Self::new(config, LaravelIndexNowTransport::new().timeout(timeout))
+    }
 }
 
 impl<T: IndexNowTransport> IndexNowClient<T> {

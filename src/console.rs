@@ -50,8 +50,7 @@ pub async fn seo_robots(
     registry: Inject<SeoRegistry>,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let effective = registry.effective_config(&config);
-    let output = effective.robots.render();
+    let output = registry.robots_txt(&config);
     let has_write = write.is_some();
     if validate {
         console.success("robots.txt is valid.");
@@ -85,12 +84,15 @@ pub async fn seo_sitemap(
 ) -> laravel::Result<()> {
     let effective = registry.effective_config(&config);
     let base = effective.base_url.clone().unwrap_or_default();
-    let builder = registry.sitemap_builder(&base);
     let base_index = if base.trim().is_empty() {
         "http://localhost/sitemap.xml".to_owned()
     } else {
         format!("{}/sitemap.xml", base.trim().trim_end_matches('/'))
     };
+    let builder = registry
+        .build_sitemap_async(&effective)
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
     let rendered = builder
         .render_chunks(&base_index, "sitemap-{n}.xml")
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
@@ -219,9 +221,8 @@ pub async fn seo_llms(
     console: &mut Console,
 ) -> laravel::Result<()> {
     let effective = registry.effective_config(&config);
-    let document = registry.llms_txt(&effective);
-    let compact = document.render_llms_txt();
-    let full = document.render_llms_full_txt();
+    let compact = registry.llms_txt_string(&effective);
+    let full = registry.llms_full_txt_string(&effective);
     let has_write = write.is_some();
     if validate {
         if compact.trim().is_empty() {
@@ -273,17 +274,27 @@ pub async fn seo_audit(
     }
     #[cfg(feature = "sitemap")]
     {
-        let base = effective.base_url.clone().unwrap_or_default();
-        let builder = registry.sitemap_builder(&base);
-        if let Err(error) = builder.render_single() {
-            audit.push(
+        match registry.build_sitemap_async(&effective).await {
+            Ok(builder) => {
+                if let Err(error) = builder.render_single() {
+                    audit.push(
+                        crate::diagnostics::Diagnostic::new(
+                            Severity::Error,
+                            "sitemap_invalid",
+                            error.to_string(),
+                        )
+                        .field("sitemap"),
+                    );
+                }
+            }
+            Err(error) => audit.push(
                 crate::diagnostics::Diagnostic::new(
                     Severity::Error,
                     "sitemap_invalid",
                     error.to_string(),
                 )
                 .field("sitemap"),
-            );
+            ),
         }
     }
 

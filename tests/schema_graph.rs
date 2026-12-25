@@ -1532,6 +1532,32 @@ fn media_schemas_cover_all_twenty_one_types() {
 }
 
 #[test]
+fn try_set_and_try_push_report_serialization_errors() {
+    let node = Node::new("Thing")
+        .try_set("name", "ok")
+        .expect("sets string")
+        .try_push("tags", "a")
+        .expect("pushes string");
+    let value = node.to_value();
+    assert_eq!(value["name"], "ok");
+    assert_eq!(value["tags"][0], "a");
+
+    let bad = std::collections::BTreeMap::from([((1u8, 2u8), 3u8)]);
+    let error = Node::new("Thing")
+        .try_set("bad", &bad)
+        .expect_err("set must fail");
+    assert!(matches!(error, laravel_seo::Error::Serialization(_)));
+    let error = Node::new("Thing")
+        .try_push("bad", &bad)
+        .expect_err("push must fail");
+    assert!(matches!(error, laravel_seo::Error::Serialization(_)));
+
+    // Legacy set/push remain lenient and skip values that fail to serialize.
+    let lenient = Node::new("Thing").set("bad", &bad).push("bad", &bad);
+    assert!(lenient.get("bad").is_none());
+}
+
+#[test]
 fn common_schemas_cover_speakable_terms_images_and_other_values() {
     let speakable = typed(
         SpeakableSpecification::new()

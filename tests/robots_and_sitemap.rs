@@ -564,6 +564,53 @@ mod sitemap_tests {
         assert!(matches!(bad_base, Err(Error::InvalidUrl { .. })));
     }
 
+    struct AsyncSource;
+
+    impl laravel_seo::AsyncSitemapSource for AsyncSource {
+        fn sitemap_urls<'a>(
+            &'a self,
+            base_url: &'a str,
+        ) -> laravel_seo::BoxFuture<'a, laravel_seo::Result<Vec<SitemapUrl>>> {
+            let url = format!("{base_url}/async");
+            Box::pin(async move { Ok(vec![SitemapUrl::new(url)]) })
+        }
+    }
+
+    struct FailingAsyncSource;
+
+    impl laravel_seo::AsyncSitemapSource for FailingAsyncSource {
+        fn sitemap_urls<'a>(
+            &'a self,
+            _base_url: &'a str,
+        ) -> laravel_seo::BoxFuture<'a, laravel_seo::Result<Vec<SitemapUrl>>> {
+            Box::pin(async { Err(Error::Validation("async sitemap failed".to_owned())) })
+        }
+    }
+
+    #[test]
+    fn async_sitemap_sources_are_awaited_and_errors_propagate() {
+        let config = SeoConfig::new("Example").base_url("https://example.com");
+        let mut registry = laravel_seo::SeoRegistry::new();
+        registry.async_sitemap_source(AsyncSource);
+        laravel::testing::__run(async {
+            let builder = registry
+                .build_sitemap_async(&config)
+                .await
+                .expect("async builder");
+            let xml = builder.render_single().expect("renders");
+            assert!(xml.contains("<loc>https://example.com/async</loc>"));
+        });
+
+        let mut failing = laravel_seo::SeoRegistry::new();
+        failing.async_sitemap_source(FailingAsyncSource);
+        laravel::testing::__run(async {
+            assert!(matches!(
+                failing.build_sitemap_async(&config).await,
+                Err(Error::Validation(_))
+            ));
+        });
+    }
+
     #[test]
     fn empty_builder_renders_valid_empty_urlset() {
         let xml = SitemapBuilder::new().render_single().expect("renders");

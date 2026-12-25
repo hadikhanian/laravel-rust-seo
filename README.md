@@ -30,7 +30,7 @@ cargo add laravel-rust-seo --features full
 
 | Feature | Provides |
 |---|---|
-| `sitemap` | `SitemapBuilder`, XML escaping, chunking, `<sitemapindex>`, `SitemapSource` |
+| `sitemap` | `SitemapBuilder`, XML escaping, chunking, `<sitemapindex>`, `SitemapSource`, `AsyncSitemapSource` |
 | `spatie-sitemap` | `sitemap` plus the `spatie-laravel-sitemap` bridge in `sitemap::spatie` |
 | `ard` | ARD v1.0 catalog, URN validation, CORS responses, `Agentmap:` helper |
 | `agent-skills` | Agent Skills Discovery v0.2.0, `SKILL.md`, SHA-256 digests |
@@ -91,6 +91,8 @@ let app = Application::configure()
 Other packages and application code extend the shared `SeoRegistry` through `RegistersSeo` (`app.seo()`). Registrations are kept in the container and read per request, never in shared mutable request state.
 
 **Registration timing.** In `laravel-rust`, `.with_config(...)` runs before `ServiceProvider::register()`, while `.with_services(...)` runs after it. Route toggles in `seo.services` and initial `laravel::head` defaults are read during `register()`. Use `.with_config(...)` or register `SeoServiceProvider::new(seo_config)` (also available as `SeoServiceProvider::configured(seo_config)`) to control route activation and initial head defaults. `app.seo().configure(...)` inside `.with_services(...)` customizes request-time `effective_config()` values only, after routes and head defaults are already wired.
+
+`SeoRegistry` caches effective config, `robots.txt`, ARD JSON, WebMCP JSON, the agent skills index (with precomputed `SKILL.md` bytes and SHA-256 digests), and `llms.txt` output in shared `OnceLock` snapshots. Clones share the warm cache; every mutation resets it. `SeoConfig::from_env(&env)` reads `SEO_*` variables (including `SEO_SITE_NAME`, `SEO_BASE_URL`, `SEO_TITLE_TEMPLATE`, `SEO_DEFAULT_DESCRIPTION`, `SEO_ROBOTS_PRESET`, `SEO_ENABLE_*`, `SEO_HTTP_HEADERS`, `SEO_USE_WEB_MIDDLEWARE`, and IndexNow variables); `SeoServiceProvider::config()` calls it and falls back to `APP_NAME` or `"Laravel"` for the site name.
 
 `SeoRegistry` keeps the strict `ard_entry`, `agent_skill`, and `webmcp_tool` methods and adds validation helpers for `.with_services(...)` callbacks that cannot use `?`: `try_ard_entry` / `ard_entry_or_warn`, `try_agent_skill` / `agent_skill_or_warn`, and `try_webmcp_tool` / `webmcp_tool_or_warn`. The `try_*` methods return a typed error; the `*_or_warn` methods log a `tracing::warn!` and skip invalid input.
 
@@ -325,7 +327,7 @@ let app = TwitterCard::app(
 
 ## JSON-LD `@graph`
 
-The typed schema builders live in `laravel_seo::schema`. Serialization follows [W3C JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) and [Schema.org](https://schema.org/) with a unified `@graph` and `@id` cross-linking. Every typed value converts into a generic `Node`. `SchemaGraph` merges nodes with the same `@id`, deduplicates identical nodes without an `@id`, deeply prunes nulls and empty values before rendering, and escapes `</` as `<\/` in script tags. `JsonLdMode::UnifiedGraph` renders one `{"@context":"https://schema.org","@graph":[...]}` script; `JsonLdMode::LinkedNodes` renders one script per node. The same graph is exposed at `SeoPayload.json_ld` and added to `laravel::head::Head` as valid schema entries.
+`Node::try_set` and `Node::try_push` return `Error::Serialization` when a value cannot be serialized; `set` and `push` keep their lenient logging behavior. The typed schema builders live in `laravel_seo::schema`. Serialization follows [W3C JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) and [Schema.org](https://schema.org/) with a unified `@graph` and `@id` cross-linking. Every typed value converts into a generic `Node`. `SchemaGraph` merges nodes with the same `@id`, deduplicates identical nodes without an `@id`, deeply prunes nulls and empty values before rendering, and escapes `</` as `<\/` in script tags. `JsonLdMode::UnifiedGraph` renders one `{"@context":"https://schema.org","@graph":[...]}` script; `JsonLdMode::LinkedNodes` renders one script per node. The same graph is exposed at `SeoPayload.json_ld` and added to `laravel::head::Head` as valid schema entries.
 
 ```rust
 use laravel_seo::schema::{
@@ -536,7 +538,7 @@ let single_xml = builder.render_single()?;
 let chunks = builder.render_chunks("https://example.com/sitemap.xml", "sitemap-{n}.xml")?;
 ```
 
-`SitemapSource` lets a repository provide URLs (`fn sitemap_urls(&self, base_url: &str) -> Vec<SitemapUrl>`). `SitemapUrl::from_seo_document` and `SitemapUrl::from_seo_page` build entries from the SEO layers and automatically return `None` for `noindex` pages.
+`SitemapSource` lets a repository provide URLs (`fn sitemap_urls(&self, base_url: &str) -> Vec<SitemapUrl>`). For asynchronous repositories, implement `AsyncSitemapSource` and register it with `app.seo().async_sitemap_source(source)`. `SeoRegistry::build_sitemap_async(&config)` awaits sync and async sources together; the `/sitemap.xml` route and `seo:sitemap` command use it. `SitemapUrl::from_seo_document` and `SitemapUrl::from_seo_page` build entries from the SEO layers and automatically return `None` for `noindex` pages.
 
 Enable the route with `seo.services.sitemap = true` (it serves `/sitemap.xml` and chunk files), or generate files from the CLI:
 
@@ -573,7 +575,7 @@ Every optional service is off by default. Toggle only the routes you want in `se
 - `webmcp` -> `GET /.well-known/webmcp.json`
 - `llms` -> `GET /llms.txt` and `GET /llms-full.txt`
 - `indexnow` -> `GET /{key}.txt` when `IndexNowConfig` is configured
-- `http_headers_middleware` -> optional middleware that adds `X-Robots-Tag`, canonical `Link`, and ARD `Link` headers
+- `http_headers_middleware` -> optional middleware that adds `X-Robots-Tag`, canonical `Link`, and ARD `Link` headers. `SeoDocument::apply()` stores page headers in hidden request context under `laravel_seo:request_headers`; the middleware applies those page-specific headers when present and never overwrites headers already set on the response, falling back to global defaults only when no `SeoDocument` ran.
 - `use_web_middleware` -> register enabled discovery routes in the `web` middleware group (`.use_web_middleware(true)`) so group middleware such as security headers runs on them as well
 
 ### ARD (`ard`)
@@ -687,6 +689,8 @@ if let Some(markdown) = MarkdownResponse::from_accept_header("# Hello\n", Some(a
 
 Register sections with `app.seo().llms_section(section)` and enable `seo.services.llms = true` for `/llms.txt` and `/llms-full.txt`.
 
+`laravel_seo::llms::markdown_for_agents` is a middleware for `Accept: text/markdown`. Register a `MarkdownPageResolver` with `app.seo().markdown_resolver(|path: &str| ...)` and append the middleware. Matching pages return Markdown with `Content-Type: text/markdown; charset=utf-8`, `Vary: Accept`, `x-markdown-tokens`, and an optional `Content-Signal` from the robots policy. Without a resolver match it falls back to `llms-full.txt` when LLM content is configured, then passes the request through. Normal responses receive `Vary: Accept`.
+
 ### IndexNow (`indexnow`)
 
 IndexNow follows the [IndexNow documentation](https://www.indexnow.org/documentation) for single GET and bulk POST submissions; participating engines include Bing, Yandex, Naver, and Seznam.
@@ -713,7 +717,7 @@ client.submit_single_get("https://example.com/posts/7").await?;
 let bulk = fake.bulk_submissions();
 ```
 
-Keys are 8-128 ASCII alphanumeric characters. URLs must be absolute HTTP(S) URLs on the configured host. Submissions batch up to 10,000 URLs per POST payload. Set `seo.indexnow = Some(config)` and enable `seo.services.indexnow = true` to serve `/{key}.txt`. Implement `IndexNowTransport` for a network transport; the crate ships the trait and `IndexNowFake`, not a network client.
+Keys are 8-128 ASCII alphanumeric characters. URLs must be absolute HTTP(S) URLs on the configured host. Submissions batch up to 10,000 URLs per POST payload. Set `seo.indexnow = Some(config)` and enable `seo.services.indexnow = true` to serve `/{key}.txt`. For production submissions, `IndexNowClient::with_laravel_http(config)` uses `LaravelIndexNowTransport` through `laravel::http::client` with a configurable timeout (10 seconds by default). `200` and `202` succeed, `400`/`403`/`422` return `Error::Validation`, and `5xx`, timeout, or network failures return `Error::Io`. Implement `IndexNowTransport` for custom transports, and use `IndexNowFake` or `laravel::http::client::fake()` in tests.
 
 ## CLI commands
 

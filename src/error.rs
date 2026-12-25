@@ -27,7 +27,7 @@ pub enum Error {
 
     /// JSON serialization failed.
     #[error("serialization failed: {0}")]
-    Serialization(#[from] serde_json::Error),
+    Serialization(String),
 
     /// A renderer could not produce output.
     #[error("render failed: {0}")]
@@ -44,4 +44,10 @@ pub enum Error {
     /// File I/O failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialization(error.to_string())
+    }
 }

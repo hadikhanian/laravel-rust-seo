@@ -14,6 +14,9 @@ use crate::meta::{MetaAttribute, MetaTag};
 use crate::open_graph::{OgMedia, OgType, OpenGraph};
 use crate::twitter::{TwitterCard, TwitterCardKind, card_extra_tags};
 
+/// Hidden context key storing per-request SEO HTTP headers from [`SeoDocument::apply`].
+pub const REQUEST_HEADERS_CONTEXT_KEY: &str = "laravel_seo:request_headers";
+
 /// A serializable metadata payload for Vue, React, or an API response.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SeoPayload {
@@ -290,6 +293,9 @@ impl SeoDocument {
     pub fn apply(&self) -> Result<()> {
         let head = self.into_head()?;
         laravel::head::merge(head);
+        if laravel::context::Context::current().is_some() {
+            laravel::context::add_hidden(REQUEST_HEADERS_CONTEXT_KEY, self.http_headers());
+        }
         Ok(())
     }
 }

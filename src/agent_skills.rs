@@ -281,12 +281,12 @@ impl AgentSkill {
     /// Computes the `sha256:<hex>` digest of the exact rendered `SKILL.md` bytes.
     pub fn digest(&self) -> String {
         let rendered = self.render_markdown();
-        let hash = Sha256::digest(rendered.as_bytes());
-        format!("sha256:{}", hex::encode(hash))
+        digest_markdown(&rendered)
     }
 
-    /// Builds the index entry for this skill.
-    pub fn index_entry(&self) -> SkillIndexEntry {
+    /// Builds the index entry for this skill using already-rendered `SKILL.md`
+    /// bytes, avoiding a second render and digest pass.
+    pub(crate) fn index_entry_with_markdown(&self, rendered: &str) -> SkillIndexEntry {
         SkillIndexEntry {
             name: self.name.clone(),
             title: self.title.trim().to_owned(),
@@ -299,8 +299,14 @@ impl AgentSkill {
                 .map(str::to_owned),
             skill_type: self.skill_type,
             url: self.resolved_url(),
-            digest: self.digest(),
+            digest: digest_markdown(rendered),
         }
+    }
+
+    /// Builds the index entry for this skill.
+    pub fn index_entry(&self) -> SkillIndexEntry {
+        let rendered = self.render_markdown();
+        self.index_entry_with_markdown(&rendered)
     }
 
     /// Builds an HTTP `text/markdown` response with the rendered `SKILL.md`.
@@ -321,6 +327,9 @@ pub struct AgentSkillsIndex {
     /// Full definitions used to render `SKILL.md` and register ARD entries.
     #[serde(skip)]
     definitions: Vec<AgentSkill>,
+    /// Precomputed `SKILL.md` bytes, parallel to `definitions`.
+    #[serde(skip)]
+    rendered: Vec<String>,
 }
 
 impl Default for AgentSkillsIndex {
@@ -336,12 +345,15 @@ impl AgentSkillsIndex {
             schema: AGENT_SKILLS_SCHEMA.to_owned(),
             skills: Vec::new(),
             definitions: Vec::new(),
+            rendered: Vec::new(),
         }
     }
 
-    /// Adds or replaces a skill by slug.
+    /// Adds or replaces a skill by slug, precomputing its `SKILL.md` bytes and
+    /// SHA-256 digest once.
     pub fn add(&mut self, skill: AgentSkill) -> &mut Self {
-        let entry = skill.index_entry();
+        let rendered = skill.render_markdown();
+        let entry = skill.index_entry_with_markdown(&rendered);
         if let Some(position) = self
             .skills
             .iter()
@@ -349,9 +361,11 @@ impl AgentSkillsIndex {
         {
             self.skills[position] = entry;
             self.definitions[position] = skill;
+            self.rendered[position] = rendered;
         } else {
             self.skills.push(entry);
             self.definitions.push(skill);
+            self.rendered.push(rendered);
         }
         self
     }
@@ -374,9 +388,13 @@ impl AgentSkillsIndex {
             .find(|skill| skill.name.as_str() == name)
     }
 
-    /// Returns the rendered `SKILL.md` for a slug.
+    /// Returns the precomputed rendered `SKILL.md` for a slug.
     pub fn markdown(&self, name: &str) -> Option<String> {
-        self.find(name).map(AgentSkill::render_markdown)
+        let position = self
+            .definitions
+            .iter()
+            .position(|skill| skill.name.as_str() == name)?;
+        self.rendered.get(position).cloned()
     }
 
     /// Validates every skill and confirms the recorded digest matches.
@@ -458,6 +476,11 @@ impl AgentSkillsIndex {
             catalog.add(entry);
         }
     }
+}
+
+fn digest_markdown(rendered: &str) -> String {
+    let hash = Sha256::digest(rendered.as_bytes());
+    format!("sha256:{}", hex::encode(hash))
 }
 
 fn yaml_quote(value: &str) -> String {

@@ -124,22 +124,80 @@ impl Node {
 
     /// Sets a property, serializing `value` to JSON. `@id` and `@type` are
     /// handled specially; all other keys become JSON-LD properties.
+    ///
+    /// Serialization failures are logged and skipped. Use [`try_set`](Self::try_set)
+    /// for a typed error.
     pub fn set(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
-        self.assign(key.into().trim().to_owned(), value);
-        self
+        let key = key.into().trim().to_owned();
+        if key.is_empty() {
+            return self;
+        }
+        match serde_json::to_value(value) {
+            Ok(value) => {
+                self.assign_value(key, value);
+                self
+            }
+            Err(error) => {
+                tracing::warn!(%error, key = %key, "schema value could not be serialized; skipping");
+                self
+            }
+        }
+    }
+
+    /// Fallible [`set`](Self::set): returns [`Error::Serialization`](crate::Error::Serialization)
+    /// when `value` cannot be serialized to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Serialization`] when `value` fails to serialize.
+    pub fn try_set(
+        mut self,
+        key: impl Into<String>,
+        value: impl Serialize,
+    ) -> crate::error::Result<Self> {
+        let key = key.into().trim().to_owned();
+        let value = serde_json::to_value(value)
+            .map_err(|error| crate::Error::Serialization(error.to_string()))?;
+        if !key.is_empty() {
+            self.assign_value(key, value);
+        }
+        Ok(self)
     }
 
     /// Appends a value to an array property.
-    pub fn push(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
+    ///
+    /// Serialization failures are logged and skipped. Use
+    /// [`try_push`](Self::try_push) for a typed error.
+    pub fn push(self, key: impl Into<String>, value: impl Serialize) -> Self {
         let key = key.into().trim().to_owned();
-        let value = match serde_json::to_value(value) {
-            Ok(value) => value,
+        match serde_json::to_value(value) {
+            Ok(value) => self.push_value(key, value),
             Err(error) => {
                 tracing::warn!(%error, key = %key, "schema value could not be serialized; skipping");
-                return self;
+                self
             }
-        };
+        }
+    }
 
+    /// Fallible [`push`](Self::push): returns
+    /// [`Error::Serialization`](crate::Error::Serialization) when `value` cannot
+    /// be serialized to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Serialization`] when `value` fails to serialize.
+    pub fn try_push(
+        self,
+        key: impl Into<String>,
+        value: impl Serialize,
+    ) -> crate::error::Result<Self> {
+        let key = key.into().trim().to_owned();
+        let value = serde_json::to_value(value)
+            .map_err(|error| crate::Error::Serialization(error.to_string()))?;
+        Ok(self.push_value(key, value))
+    }
+
+    fn push_value(mut self, key: String, value: Value) -> Self {
         match key.as_str() {
             "@id" => {
                 if let Value::String(id) = value {
@@ -147,25 +205,7 @@ impl Node {
                     self.id = if id.is_empty() { None } else { Some(id) };
                 }
             }
-            "@type" => match value {
-                Value::String(type_name) => {
-                    let type_name = type_name.trim().to_owned();
-                    if !type_name.is_empty() && !self.types.contains(&type_name) {
-                        self.types.push(type_name);
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        if let Value::String(type_name) = item {
-                            let type_name = type_name.trim().to_owned();
-                            if !type_name.is_empty() && !self.types.contains(&type_name) {
-                                self.types.push(type_name);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
+            "@type" => self.apply_types(value),
             _ if key.is_empty() => {}
             _ => match self.properties.get_mut(&key) {
                 Some(Value::Array(items)) => items.push(value),
@@ -178,22 +218,13 @@ impl Node {
                 }
             },
         }
-
         self
     }
 
-    fn assign(&mut self, key: String, value: impl Serialize) {
+    fn assign_value(&mut self, key: String, value: Value) {
         if key.is_empty() {
             return;
         }
-        let value = match serde_json::to_value(value) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(%error, key = %key, "schema value could not be serialized; skipping");
-                return;
-            }
-        };
-
         match key.as_str() {
             "@id" => {
                 if let Value::String(id) = value {

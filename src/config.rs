@@ -1,5 +1,6 @@
 //! Layer 1 configuration: site-wide SEO defaults.
 
+use laravel::config::Env;
 use serde::Serialize;
 use url::Url;
 
@@ -670,5 +671,94 @@ impl SeoConfig {
     pub fn indexnow(mut self, config: IndexNowConfig) -> Self {
         self.indexnow = Some(config);
         self
+    }
+
+    /// Builds a configuration from `SEO_*` environment variables.
+    ///
+    /// Reads `SEO_SITE_NAME`, `SEO_BASE_URL`, `SEO_TITLE_TEMPLATE`,
+    /// `SEO_DEFAULT_DESCRIPTION`, `SEO_ROBOTS_PRESET`, the boolean toggles
+    /// `SEO_ENABLE_ROBOTS`, `SEO_ENABLE_SITEMAP`, `SEO_ENABLE_ARD`,
+    /// `SEO_ENABLE_AGENT_SKILLS`, `SEO_ENABLE_WEBMCP`, `SEO_ENABLE_LLMS`,
+    /// `SEO_ENABLE_INDEXNOW`, `SEO_HTTP_HEADERS`, `SEO_USE_WEB_MIDDLEWARE`, and
+    /// with the `indexnow` feature `SEO_INDEXNOW_KEY`, `SEO_INDEXNOW_HOST`,
+    /// and `SEO_INDEXNOW_KEY_LOCATION`.
+    ///
+    /// Every boolean toggle defaults to `false`. Invalid values are logged and
+    /// ignored.
+    pub fn from_env(env: &Env) -> Self {
+        let mut seo = Self::default();
+
+        if let Some(site_name) = env.get::<String>("SEO_SITE_NAME") {
+            seo.site_name = site_name;
+        }
+        if let Some(base_url) = env.get::<String>("SEO_BASE_URL") {
+            seo.base_url = Some(base_url);
+        }
+        if let Some(raw) = env.get::<String>("SEO_TITLE_TEMPLATE") {
+            match TitleTemplate::parse(raw) {
+                Ok(template) => seo.title_template = Some(template),
+                Err(error) => tracing::warn!(%error, "invalid SEO_TITLE_TEMPLATE ignored"),
+            }
+        }
+        if let Some(description) = env.get::<String>("SEO_DEFAULT_DESCRIPTION") {
+            seo.default_description = Some(description);
+        }
+        if let Some(raw) = env.get::<String>("SEO_ROBOTS_PRESET") {
+            match parse_robots_preset(&raw) {
+                Some(preset) => seo.robots = RobotsPolicy::from_preset(preset),
+                None => tracing::warn!(value = %raw, "unknown SEO_ROBOTS_PRESET ignored"),
+            }
+        }
+
+        seo.services.robots_route = env.get::<bool>("SEO_ENABLE_ROBOTS").unwrap_or(false);
+        seo.services.sitemap = env.get::<bool>("SEO_ENABLE_SITEMAP").unwrap_or(false);
+        seo.services.ard = env.get::<bool>("SEO_ENABLE_ARD").unwrap_or(false);
+        seo.services.agent_skills = env.get::<bool>("SEO_ENABLE_AGENT_SKILLS").unwrap_or(false);
+        seo.services.webmcp = env.get::<bool>("SEO_ENABLE_WEBMCP").unwrap_or(false);
+        seo.services.llms = env.get::<bool>("SEO_ENABLE_LLMS").unwrap_or(false);
+        seo.services.indexnow = env.get::<bool>("SEO_ENABLE_INDEXNOW").unwrap_or(false);
+        seo.services.http_headers_middleware = env.get::<bool>("SEO_HTTP_HEADERS").unwrap_or(false);
+        seo.services.use_web_middleware =
+            env.get::<bool>("SEO_USE_WEB_MIDDLEWARE").unwrap_or(false);
+
+        #[cfg(feature = "indexnow")]
+        {
+            let key = env.get::<String>("SEO_INDEXNOW_KEY");
+            let host = env.get::<String>("SEO_INDEXNOW_HOST");
+            if let (Some(key), Some(host)) = (key, host) {
+                match IndexNowConfig::try_new(key, host) {
+                    Ok(mut config) => {
+                        if let Some(location) = env.get::<String>("SEO_INDEXNOW_KEY_LOCATION") {
+                            config = config.key_location(location);
+                        }
+                        match config.validate() {
+                            Ok(()) => seo.indexnow = Some(config),
+                            Err(error) => {
+                                tracing::warn!(%error, "invalid IndexNow environment config ignored")
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "invalid IndexNow environment config ignored")
+                    }
+                }
+            }
+        }
+
+        seo
+    }
+}
+
+fn parse_robots_preset(value: &str) -> Option<RobotsPreset> {
+    match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "allow-all" | "allowall" => Some(RobotsPreset::AllowAll),
+        "allow-search-block-training" | "allowsearchblocktraining" => {
+            Some(RobotsPreset::AllowSearchBlockTraining)
+        }
+        "allow-all-ai-agents" | "allowallaiagents" => Some(RobotsPreset::AllowAllAiAgents),
+        "block-all-ai" | "blockallai" => Some(RobotsPreset::BlockAllAi),
+        "strict-private" | "strictprivate" => Some(RobotsPreset::StrictPrivate),
+        "custom" => Some(RobotsPreset::Custom),
+        _ => None,
     }
 }

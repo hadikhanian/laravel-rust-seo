@@ -105,6 +105,7 @@ pub use error::{Error, Result};
 pub use indexnow::{
     INDEXNOW_ENDPOINT, INDEXNOW_MAX_URLS, IndexNowClient, IndexNowConfig, IndexNowFake,
     IndexNowRecord, IndexNowResponse, IndexNowSubmission, IndexNowTransport,
+    LaravelIndexNowTransport,
 };
 #[cfg(feature = "llms")]
 pub use llms::{
@@ -121,7 +122,8 @@ pub use open_graph::{
 };
 pub use provider::{RegistersSeo, SeoRegistry, SeoServiceProvider};
 pub use render::{
-    PayloadAttribute, PayloadHeader, PayloadLink, PayloadMeta, SeoPayload, escape_html,
+    PayloadAttribute, PayloadHeader, PayloadLink, PayloadMeta, REQUEST_HEADERS_CONTEXT_KEY,
+    SeoPayload, escape_html,
 };
 pub use robots::{
     BotCategory, BotInfo, BotRegistry, ContentSignal, ContentUsage, RobotsPolicy, RobotsPreset,
@@ -133,8 +135,8 @@ pub use schema::{
 };
 #[cfg(feature = "sitemap")]
 pub use sitemap::{
-    ChangeFreq, RenderedSitemaps, SitemapAlternate, SitemapBuilder, SitemapImage, SitemapNews,
-    SitemapSource, SitemapUrl, SitemapVideo, escape_xml,
+    AsyncSitemapSource, BoxFuture, ChangeFreq, RenderedSitemaps, SitemapAlternate, SitemapBuilder,
+    SitemapImage, SitemapNews, SitemapSource, SitemapUrl, SitemapVideo, escape_xml,
 };
 pub use twitter::{TwitterApp, TwitterAppTarget, TwitterCard, TwitterCardKind, TwitterPlayer};
 #[cfg(feature = "webmcp")]

@@ -596,6 +596,16 @@ pub trait SitemapSource: Send + Sync {
     fn sitemap_urls(&self, base_url: &str) -> Vec<SitemapUrl>;
 }
 
+/// A boxed, `Send` future returned by [`AsyncSitemapSource`].
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// An asynchronous source of sitemap URLs, such as a database-backed
+/// repository.
+pub trait AsyncSitemapSource: Send + Sync {
+    /// Returns the sitemap entries for the given absolute base URL.
+    fn sitemap_urls<'a>(&'a self, base_url: &'a str) -> BoxFuture<'a, Result<Vec<SitemapUrl>>>;
+}
+
 impl SitemapSource for SeoDocument {
     fn sitemap_urls(&self, base_url: &str) -> Vec<SitemapUrl> {
         SitemapUrl::from_seo_document(self, base_url)

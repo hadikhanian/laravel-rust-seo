@@ -3,8 +3,12 @@
 //!
 //! Enabled by the `llms` feature.
 
+use laravel::container::Inject;
+use laravel::http::{Next, Request, Response};
 use serde::Serialize;
 
+use crate::config::SeoConfig;
+use crate::provider::SeoRegistry;
 use crate::robots::ContentSignal;
 
 /// Path served for `llms.txt`.
@@ -364,4 +368,86 @@ impl MarkdownResponse {
 fn estimate_tokens(body: &str) -> usize {
     let chars = body.chars().count();
     chars.div_ceil(4)
+}
+
+/// Resolves a request path to Markdown for
+/// [`markdown_for_agents`] content negotiation.
+pub trait MarkdownPageResolver: Send + Sync {
+    /// Returns the Markdown document for `path`, or `None` to fall back to
+    /// `llms-full.txt` or the normal handler.
+    fn markdown_for_path(&self, path: &str) -> Option<String>;
+}
+
+impl<F> MarkdownPageResolver for F
+where
+    F: for<'a> Fn(&'a str) -> Option<String> + Send + Sync,
+{
+    fn markdown_for_path(&self, path: &str) -> Option<String> {
+        self(path)
+    }
+}
+
+/// Middleware that negotiates `Accept: text/markdown` for AI agents.
+///
+/// When the request accepts Markdown, a registered
+/// [`MarkdownPageResolver`] may return the
+/// page's Markdown. Otherwise, when LLM content is configured, the response
+/// falls back to `llms-full.txt`. If neither applies, the request passes
+/// through to the next handler. Markdown responses carry
+/// `Content-Type: text/markdown; charset=utf-8`, `Vary: Accept`,
+/// `x-markdown-tokens`, and an optional `Content-Signal` header from the
+/// robots policy. Normal responses receive `Vary: Accept`.
+#[laravel::http::middleware]
+pub async fn markdown_for_agents(
+    config: Inject<SeoConfig>,
+    registry: Inject<SeoRegistry>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.path().to_owned();
+    let accept = request.header("accept").map(str::to_owned);
+
+    if accept
+        .as_deref()
+        .is_some_and(MarkdownResponse::accepts_markdown)
+    {
+        let effective = registry.effective_config(&config);
+        let body = registry.markdown_for_path(&path).or_else(|| {
+            if registry.has_llms_content(&effective) {
+                Some(registry.llms_full_txt_string(&effective))
+            } else {
+                None
+            }
+        });
+        if let Some(body) = body {
+            let mut response = MarkdownResponse::new(body);
+            if let Some(signal) = effective.robots.content_signal() {
+                response = response.with_signal(signal);
+            }
+            return response.into_response();
+        }
+    }
+
+    with_vary_accept(next.run(request).await)
+}
+
+fn with_vary_accept(response: Response) -> Response {
+    let existing = response
+        .headers()
+        .get("vary")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    match existing {
+        Some(value)
+            if value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("accept")) =>
+        {
+            response
+        }
+        Some(value) if !value.trim().is_empty() => {
+            response.with_header("vary", format!("{value}, Accept"))
+        }
+        _ => response.with_header("vary", "Accept"),
+    }
 }

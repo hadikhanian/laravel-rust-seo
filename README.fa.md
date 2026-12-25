@@ -30,7 +30,7 @@ cargo add laravel-rust-seo --features full
 
 | قابلیت | خروجی |
 |---|---|
-| `sitemap` | `SitemapBuilder`، escape برای XML، تقسیم فایل، `<sitemapindex>` و `SitemapSource` |
+| `sitemap` | `SitemapBuilder`، escape برای XML، تقسیم فایل، `<sitemapindex>`، `SitemapSource` و `AsyncSitemapSource` |
 | `spatie-sitemap` | قابلیت `sitemap` به‌علاوه پل `spatie-laravel-sitemap` در `sitemap::spatie` |
 | `ard` | کاتالوگ ARD v1.0، بررسی URN، پاسخ با CORS و کمکی `Agentmap:` |
 | `agent-skills` | Agent Skills Discovery v0.2.0، فایل `SKILL.md` و digest با SHA-256 |
@@ -91,6 +91,8 @@ let app = Application::configure()
 سایر بسته‌ها و کد اپلیکیشن از طریق `RegistersSeo` (`app.seo()`) رجیستری مشترک `SeoRegistry` را گسترش می‌دهند. ثبت‌ها در container نگه داشته می‌شوند و در هر درخواست خوانده می‌شوند. هیچ حالت مخصوص درخواست در سینگلتون‌ها ذخیره نمی‌شود.
 
 **زمان اجرای ثبت‌ها.** در `laravel-rust`، متد `.with_config(...)` پیش از `ServiceProvider::register()` اجرا می‌شود و متد `.with_services(...)` پس از آن. کلیدهای مسیرها در `seo.services` و پیش‌فرض‌های اولیه `laravel::head` در زمان `register()` خوانده می‌شوند. برای کنترل فعال بودن مسیرها و پیش‌فرض‌های اولیه head از `.with_config(...)` یا `SeoServiceProvider::new(seo_config)` استفاده کنید. همین سازنده با نام `SeoServiceProvider::configured(seo_config)` هم در دسترس است. متد `app.seo().configure(...)` در `.with_services(...)` فقط مقدارهای `effective_config()` را در زمان درخواست تغییر می‌دهد. در این مرحله مسیرها و پیش‌فرض‌های head قبلا ثبت شده‌اند.
+
+`SeoRegistry` خروجی effective config، فایل `robots.txt`، JSON مربوط به ARD، JSON مربوط به WebMCP، index مربوط به agent skills (همراه با بایت‌های آماده `SKILL.md` و digest با SHA-256) و خروجی `llms.txt` را در snapshotهای مشترک `OnceLock` نگه می‌دارد. cloneها cache گرم را به اشتراک می‌گذارند. هر تغییر cache را پاک می‌کند. متد `SeoConfig::from_env(&env)` متغیرهای `SEO_*` را می‌خواند: `SEO_SITE_NAME`، `SEO_BASE_URL`، `SEO_TITLE_TEMPLATE`، `SEO_DEFAULT_DESCRIPTION`، `SEO_ROBOTS_PRESET`، `SEO_ENABLE_*`، `SEO_HTTP_HEADERS`، `SEO_USE_WEB_MIDDLEWARE` و متغیرهای IndexNow. `SeoServiceProvider::config()` این متد را صدا می‌زند و اگر نام سایت خالی باشد از `APP_NAME` یا `Laravel` استفاده می‌کند.
 
 `SeoRegistry` متدهای سخت‌گیرانه `ard_entry`، `agent_skill` و `webmcp_tool` را نگه می‌دارد و برای callbackهای `.with_services(...)` که نمی‌توانند از `?` استفاده کنند، متدهای بررسی اضافه دارد: `try_ard_entry` و `ard_entry_or_warn`، `try_agent_skill` و `agent_skill_or_warn`، و `try_webmcp_tool` و `webmcp_tool_or_warn`. متدهای `try_*` خطای نوع‌دار برمی‌گردانند. متدهای `*_or_warn` با `tracing::warn!` هشدار می‌دهند و ورودی نامعتبر را رد می‌کنند.
 
@@ -325,7 +327,7 @@ let app = TwitterCard::app(
 
 ## JSON-LD و `@graph`
 
-سازنده‌های نوع‌دار schema در `laravel_seo::schema` هستند. خروجی از [W3C JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) و [Schema.org](https://schema.org/) با `@graph` یکپارچه و پیوند `@id` پیروی می‌کند. هر مقدار نوع‌دار به `Node` عمومی تبدیل می‌شود. `SchemaGraph` گره‌هایی با `@id` یکسان را merge می‌کند، گره‌های بدون `@id` را با برابری JSON حذف تکراری می‌کند، مقادیر null و خالی را در همه عمق‌ها حذف می‌کند و در تگ script، رشته `</` را به `<\/` تبدیل می‌کند. `JsonLdMode::UnifiedGraph` یک script با `{"@context":"https://schema.org","@graph":[...]}` می‌سازد. `JsonLdMode::LinkedNodes` برای هر گره یک script جدا می‌سازد. همین گراف در `SeoPayload.json_ld` قرار می‌گیرد و به `laravel::head::Head` به‌صورت ورودی‌های معتبر schema اضافه می‌شود.
+متدهای `Node::try_set` و `Node::try_push` در صورت خطای سریال‌سازی `Error::Serialization` برمی‌گردانند. متدهای `set` و `push` رفتار قبلی را نگه می‌دارند و خطا را log می‌کنند. سازنده‌های نوع‌دار schema در `laravel_seo::schema` هستند. خروجی از [W3C JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) و [Schema.org](https://schema.org/) با `@graph` یکپارچه و پیوند `@id` پیروی می‌کند. هر مقدار نوع‌دار به `Node` عمومی تبدیل می‌شود. `SchemaGraph` گره‌هایی با `@id` یکسان را merge می‌کند، گره‌های بدون `@id` را با برابری JSON حذف تکراری می‌کند، مقادیر null و خالی را در همه عمق‌ها حذف می‌کند و در تگ script، رشته `</` را به `<\/` تبدیل می‌کند. `JsonLdMode::UnifiedGraph` یک script با `{"@context":"https://schema.org","@graph":[...]}` می‌سازد. `JsonLdMode::LinkedNodes` برای هر گره یک script جدا می‌سازد. همین گراف در `SeoPayload.json_ld` قرار می‌گیرد و به `laravel::head::Head` به‌صورت ورودی‌های معتبر schema اضافه می‌شود.
 
 ```rust
 use laravel_seo::schema::{
@@ -536,7 +538,7 @@ let single_xml = builder.render_single()?;
 let chunks = builder.render_chunks("https://example.com/sitemap.xml", "sitemap-{n}.xml")?;
 ```
 
-`SitemapSource` به یک مخزن امکان می‌دهد نشانی‌ها را برگرداند (`fn sitemap_urls(&self, base_url: &str) -> Vec<SitemapUrl>`). `SitemapUrl::from_seo_document` و `SitemapUrl::from_seo_page` مدخل‌ها را از لایه‌های سئو می‌سازند و برای صفحه‌های `noindex` به‌صورت خودکار `None` برمی‌گردانند.
+`SitemapSource` به یک مخزن امکان می‌دهد نشانی‌ها را برگرداند (`fn sitemap_urls(&self, base_url: &str) -> Vec<SitemapUrl>`). برای مخزن‌های asynchronous، `AsyncSitemapSource` را پیاده کنید و آن را با `app.seo().async_sitemap_source(source)` ثبت کنید. متد `SeoRegistry::build_sitemap_async(&config)` منبع‌های sync و async را با هم await می‌کند. مسیر `/sitemap.xml` و دستور `seo:sitemap` از همین متد استفاده می‌کنند. `SitemapUrl::from_seo_document` و `SitemapUrl::from_seo_page` مدخل‌ها را از لایه‌های سئو می‌سازند و برای صفحه‌های `noindex` به‌صورت خودکار `None` برمی‌گردانند.
 
 مسیر را با `seo.services.sitemap = true` روشن کنید تا `/sitemap.xml` و فایل‌های chunk سرو شوند. یا فایل‌ها را با CLI بسازید:
 
@@ -573,7 +575,7 @@ register_sitemap_url(&mut policy, "https://example.com/sitemap.xml");
 - `webmcp` -> `GET /.well-known/webmcp.json`
 - `llms` -> `GET /llms.txt` و `GET /llms-full.txt`
 - `indexnow` -> `GET /{key}.txt` وقتی `IndexNowConfig` تنظیم شده باشد
-- `http_headers_middleware` -> middleware اختیاری که هدرهای `X-Robots-Tag`، `Link` برای canonical و `Link` برای ARD را اضافه می‌کند
+- `http_headers_middleware` -> middleware اختیاری که هدرهای `X-Robots-Tag`، `Link` برای canonical و `Link` برای ARD را اضافه می‌کند. متد `SeoDocument::apply()` هدرهای صفحه را در context پنهان درخواست با کلید `laravel_seo:request_headers` ذخیره می‌کند. middleware ابتدا هدرهای صفحه را اعمال می‌کند و هدرهایی را که روی response تنظیم شده‌اند بازنویسی نمی‌کند. فقط وقتی `SeoDocument` اجرا نشده باشد از پیش‌فرض‌های global استفاده می‌کند
 - `use_web_middleware` -> مسیرهای فعال کشف را در گروه middleware به نام `web` ثبت می‌کند (`.use_web_middleware(true)`). middlewareهای این گروه مثل security headers هم روی این مسیرها اجرا می‌شوند
 
 ### ARD (`ard`)
@@ -687,6 +689,8 @@ if let Some(markdown) = MarkdownResponse::from_accept_header("# Hello\n", Some(a
 
 بخش‌ها را با `app.seo().llms_section(section)` ثبت کنید و `seo.services.llms = true` را برای `/llms.txt` و `/llms-full.txt` روشن کنید.
 
+middleware به نام `laravel_seo::llms::markdown_for_agents` برای `Accept: text/markdown` است. یک `MarkdownPageResolver` را با `app.seo().markdown_resolver(|path: &str| ...)` ثبت کنید و این middleware را اضافه کنید. صفحه‌های منطبق، Markdown را با `Content-Type: text/markdown; charset=utf-8`، `Vary: Accept`، `x-markdown-tokens` و در صورت وجود `Content-Signal` از سیاست robots برمی‌گردانند. اگر resolver موردی پیدا نکند، وقتی محتوای LLM تنظیم شده باشد `llms-full.txt` برگردانده می‌شود. در غیر این صورت درخواست به handler عادی می‌رسد. پاسخ‌های عادی هدر `Vary: Accept` می‌گیرند.
+
 ### IndexNow (`indexnow`)
 
 IndexNow از [مستندات IndexNow](https://www.indexnow.org/documentation) برای ارسال GET برای یک نشانی و POST دسته‌ای پیروی می‌کند. موتورهای همکار شامل Bing، Yandex، Naver و Seznam هستند.
@@ -713,7 +717,7 @@ client.submit_single_get("https://example.com/posts/7").await?;
 let bulk = fake.bulk_submissions();
 ```
 
-کلید باید ۸ تا ۱۲۸ کاراکتر الفبایی انگلیسی باشد. نشانی‌ها باید مطلق HTTP(S) و روی میزبان تنظیم‌شده باشند. هر POST حداکثر ۱۰٬۰۰۰ نشانی را در یک دسته می‌فرستد. برای سرو کردن `/{key}.txt` مقدار `seo.indexnow = Some(config)` را تنظیم کنید و `seo.services.indexnow = true` را روشن کنید. برای انتقال شبکه‌ای، `IndexNowTransport` را پیاده کنید. این crate فقط trait و `IndexNowFake` را ارائه می‌دهد و کلاینت شبکه‌ای همراه ندارد.
+کلید باید ۸ تا ۱۲۸ کاراکتر الفبایی انگلیسی باشد. نشانی‌ها باید مطلق HTTP(S) و روی میزبان تنظیم‌شده باشند. هر POST حداکثر ۱۰٬۰۰۰ نشانی را در یک دسته می‌فرستد. برای سرو کردن `/{key}.txt` مقدار `seo.indexnow = Some(config)` را تنظیم کنید و `seo.services.indexnow = true` را روشن کنید. برای ارسال در محیط production، متد `IndexNowClient::with_laravel_http(config)` از `LaravelIndexNowTransport` و `laravel::http::client` با timeout قابل تنظیم (پیش‌فرض ۱۰ ثانیه) استفاده می‌کند. پاسخ‌های `200` و `202` موفق هستند. پاسخ‌های `400`، `403` و `422` خطای `Error::Validation` می‌دهند. خطاهای `5xx`، timeout و شبکه خطای `Error::Io` می‌دهند. برای انتقال دلخواه، `IndexNowTransport` را پیاده کنید. در تست‌ها از `IndexNowFake` یا `laravel::http::client::fake()` استفاده کنید.
 
 ## دستورهای CLI
 

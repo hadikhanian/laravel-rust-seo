@@ -1136,3 +1136,281 @@ fn cli_seo_llms_writes_both_documents() {
             .assert_output_contains("- [Start](/start)");
     });
 }
+
+#[test]
+fn registry_cache_is_shared_across_clones_and_invalidated_on_mutation() {
+    let base = SeoConfig::new("Example").base_url("https://example.com");
+    let mut registry = laravel_seo::SeoRegistry::new();
+    let clone = registry.clone();
+
+    assert_eq!(registry.cache_id(), clone.cache_id());
+    let warm = registry.robots_txt(&base);
+    assert!(warm.contains("User-agent: *"));
+    assert_eq!(clone.robots_txt(&base), warm);
+    assert_eq!(registry.cache_id(), clone.cache_id());
+
+    registry.comment("cache-invalidated");
+    assert_ne!(registry.cache_id(), clone.cache_id());
+    let updated = registry.robots_txt(&base);
+    assert!(updated.contains("# cache-invalidated"));
+    assert!(!clone.robots_txt(&base).contains("# cache-invalidated"));
+
+    registry.configure(|seo| seo.site_name = "Updated".to_owned());
+    assert_eq!(registry.effective_config(&base).site_name, "Updated");
+    assert_eq!(clone.effective_config(&base).site_name, "Example");
+
+    #[cfg(feature = "ard")]
+    {
+        let before = registry.cache_id();
+        registry
+            .try_ard_entry(
+                "urn:air:example.com:content:cache",
+                "Cache",
+                "website",
+                "https://example.com/cache",
+            )
+            .expect("valid entry");
+        assert_ne!(before, registry.cache_id());
+        let json = registry.ard_json(&base).expect("ard json");
+        assert!(json.contains("urn:air:example.com:content:cache"));
+        let before = registry.cache_id();
+        registry
+            .try_ard_entry(
+                "urn:air:example.com:content:cache2",
+                "Cache 2",
+                "website",
+                "https://example.com/cache2",
+            )
+            .expect("valid entry");
+        assert_ne!(before, registry.cache_id());
+        assert!(
+            registry
+                .ard_json(&base)
+                .expect("ard json")
+                .contains("urn:air:example.com:content:cache2")
+        );
+    }
+}
+
+async fn page_document_handler(config: Inject<SeoConfig>) -> String {
+    let ctx = SeoContext::new("https://example.com/page");
+    let document = SeoDocument::build(&config, &ctx)
+        .merge(
+            SeoPage::new()
+                .exact_title("Page")
+                .description("Page description")
+                .canonical("/custom")
+                .robots([RobotsDirective::NoIndex, RobotsDirective::Follow]),
+        )
+        .finalize();
+    if document.apply().is_err() {
+        return "error".to_owned();
+    }
+    "page".to_owned()
+}
+
+async fn manual_headers_handler(config: Inject<SeoConfig>) -> Response {
+    let ctx = SeoContext::new("https://example.com/manual");
+    let document = SeoDocument::build(&config, &ctx)
+        .merge(
+            SeoPage::new()
+                .exact_title("Manual")
+                .description("Manual description")
+                .canonical("/manual-doc")
+                .robots([RobotsDirective::NoIndex, RobotsDirective::Follow]),
+        )
+        .finalize();
+    let _ = document.apply();
+    Response::new("manual")
+        .with_header("x-robots-tag", "manual")
+        .with_header("link", "<https://manual.example/>; rel=\"canonical\"")
+}
+
+async fn plain_headers_handler() -> Response {
+    Response::new("plain").with_header("x-robots-tag", "manual-plain")
+}
+
+#[test]
+fn seo_http_headers_prefers_document_page_headers_and_keeps_manual_headers() {
+    laravel::testing::__run(async {
+        let app = builder(env!("CARGO_MANIFEST_DIR"))
+            .with_config(|config, _| {
+                let seo = config.section_mut::<SeoConfig>();
+                seo.base_url = Some("https://example.com".to_owned());
+                seo.default_robots = vec![RobotsDirective::Index, RobotsDirective::Follow];
+                seo.services.http_headers_middleware = true;
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route.get("/page", page_document_handler);
+                    route.get("/manual", manual_headers_handler);
+                    route.get("/plain", plain_headers_handler);
+                });
+            })
+            .create();
+
+        let page = app.get("/page").await;
+        page.assert_ok()
+            .assert_header("x-robots-tag", "noindex, follow")
+            .assert_header_contains("link", "<https://example.com/custom>; rel=\"canonical\"");
+        assert!(
+            !page
+                .header("link")
+                .unwrap_or("")
+                .contains("https://example.com/page")
+        );
+
+        let manual = app.get("/manual").await;
+        manual
+            .assert_ok()
+            .assert_header("x-robots-tag", "manual")
+            .assert_header("link", "<https://manual.example/>; rel=\"canonical\"");
+
+        let plain = app.get("/plain").await;
+        plain
+            .assert_ok()
+            .assert_header("x-robots-tag", "manual-plain")
+            .assert_header_contains("link", "<https://example.com/plain>; rel=\"canonical\"");
+    });
+}
+
+#[cfg(feature = "sitemap")]
+struct AsyncRouteSource;
+
+#[cfg(feature = "sitemap")]
+impl laravel_seo::AsyncSitemapSource for AsyncRouteSource {
+    fn sitemap_urls<'a>(
+        &'a self,
+        base_url: &'a str,
+    ) -> laravel_seo::BoxFuture<'a, laravel_seo::Result<Vec<laravel_seo::SitemapUrl>>> {
+        let url = format!("{base_url}/async-route");
+        Box::pin(async move { Ok(vec![laravel_seo::SitemapUrl::new(url)]) })
+    }
+}
+
+#[cfg(feature = "sitemap")]
+#[test]
+fn sitemap_route_awaits_async_sitemap_sources() {
+    laravel::testing::__run(async {
+        let app = builder(env!("CARGO_MANIFEST_DIR"))
+            .with_config(|config, _| {
+                config.section_mut::<SeoConfig>().services.sitemap = true;
+            })
+            .with_services(|app| {
+                app.seo().async_sitemap_source(AsyncRouteSource);
+            })
+            .create();
+        let response = app.get("/sitemap.xml").await;
+        response.assert_ok();
+        assert!(
+            response
+                .text()
+                .contains("<loc>https://example.com/async-route</loc>")
+        );
+    });
+}
+
+#[cfg(feature = "llms")]
+async fn markdown_docs_handler() -> &'static str {
+    "plain docs"
+}
+
+#[cfg(feature = "llms")]
+async fn markdown_page_handler() -> &'static str {
+    "plain page"
+}
+
+#[cfg(feature = "llms")]
+#[test]
+fn markdown_for_agents_negotiates_resolver_fallback_and_vary() {
+    use laravel_seo::llms::markdown_for_agents;
+    use laravel_seo::{ContentSignal, LlmsSection, LlmsTxt, RobotsRule};
+
+    laravel::testing::__run(async {
+        let app = builder(env!("CARGO_MANIFEST_DIR"))
+            .with_config(|config, _| {
+                let seo = config.section_mut::<SeoConfig>();
+                seo.base_url = Some("https://example.com".to_owned());
+                seo.llms = Some(
+                    LlmsTxt::new("Example Docs")
+                        .summary("Docs summary")
+                        .section(LlmsSection::new("Guides").entry(
+                            "Start",
+                            "/start",
+                            Some("Begin"),
+                        )),
+                );
+                seo.robots = std::mem::take(&mut seo.robots).agent(
+                    "*",
+                    RobotsRule::new().content_signal(
+                        ContentSignal::new()
+                            .search(true)
+                            .ai_input(false)
+                            .ai_train(false),
+                    ),
+                );
+            })
+            .with_services(|app| {
+                app.seo().markdown_resolver(|path: &str| {
+                    (path == "/docs").then(|| "# Docs markdown".to_owned())
+                });
+            })
+            .with_middleware(|middleware, _| {
+                middleware.append(markdown_for_agents);
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route.get("/docs", markdown_docs_handler);
+                    route.get("/page", markdown_page_handler);
+                });
+            })
+            .create();
+
+        let normal = app.get("/docs").await;
+        normal.assert_ok().assert_header("vary", "Accept");
+        assert_eq!(normal.text(), "plain docs");
+        assert!(normal.header("x-markdown-tokens").is_none());
+
+        let docs_markdown = app.get("/docs").header("accept", "text/markdown").await;
+        docs_markdown
+            .assert_ok()
+            .assert_header("content-type", "text/markdown; charset=utf-8")
+            .assert_header("vary", "Accept")
+            .assert_header("content-signal", "search=yes, ai-input=no, ai-train=no");
+        assert_eq!(docs_markdown.text(), "# Docs markdown");
+        assert_eq!(
+            docs_markdown.header("x-markdown-tokens"),
+            Some("4".to_owned().as_str())
+        );
+
+        let fallback = app
+            .get("/page")
+            .header("accept", "text/html, text/markdown;q=0.9")
+            .await;
+        fallback
+            .assert_ok()
+            .assert_header("content-type", "text/markdown; charset=utf-8")
+            .assert_header("vary", "Accept");
+        assert!(fallback.text().contains("# Example Docs"));
+        assert!(fallback.text().contains("# Guides"));
+        assert!(fallback.text().contains("URL: /start"));
+        assert!(fallback.header("x-markdown-tokens").is_some());
+    });
+
+    laravel::testing::__run(async {
+        let app = builder(env!("CARGO_MANIFEST_DIR"))
+            .with_middleware(|middleware, _| {
+                middleware.append(markdown_for_agents);
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route.get("/plain", markdown_page_handler);
+                });
+            })
+            .create();
+        let response = app.get("/plain").header("accept", "text/markdown").await;
+        response.assert_ok().assert_header("vary", "Accept");
+        assert_eq!(response.text(), "plain page");
+        assert!(response.header("x-markdown-tokens").is_none());
+    });
+}

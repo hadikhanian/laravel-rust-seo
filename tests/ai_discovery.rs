@@ -837,4 +837,118 @@ mod indexnow_tests {
             ));
         });
     }
+
+    #[test]
+    fn laravel_indexnow_transport_uses_laravel_http_fake() {
+        use laravel::Application;
+        use laravel::config::Env;
+        use laravel::http::Method;
+        use laravel::http::client;
+        use laravel_seo::LaravelIndexNowTransport;
+
+        let config = IndexNowConfig::try_new("abcdef1234567890", "example.com").expect("config");
+        let submission = config
+            .submission(["https://example.com/a"])
+            .expect("submission");
+
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .create();
+        laravel::testing::__run(app.scope(async || {
+            let client_ok = IndexNowClient::with_laravel_http(config.clone());
+
+            let http = client::fake().with("api.indexnow.org/*", 200);
+            let response = client_ok.submit(&submission).await.expect("200");
+            assert_eq!(response.status, 200);
+            http.assert_sent(|request| {
+                request.method() == Method::POST
+                    && request.url() == "https://api.indexnow.org/indexnow"
+                    && request.data()["host"] == "example.com"
+                    && request.data()["key"] == "abcdef1234567890"
+                    && request.data()["urlList"][0] == "https://example.com/a"
+            });
+            drop(http);
+
+            let http = client::fake().with("api.indexnow.org/*", 202);
+            let response = client_ok
+                .submit_single_get("https://example.com/a")
+                .await
+                .expect("202");
+            assert_eq!(response.status, 202);
+            http.assert_sent(|request| {
+                request.method() == Method::GET
+                    && request.url().contains("url=https%3A%2F%2Fexample.com%2Fa")
+                    && request.url().contains("key=abcdef1234567890")
+            });
+            drop(http);
+
+            for status in [400, 403, 422] {
+                let http = client::fake().with("api.indexnow.org/*", status);
+                let error = client_ok
+                    .submit(&submission)
+                    .await
+                    .expect_err("validation error");
+                assert!(
+                    matches!(error, Error::Validation(_)),
+                    "status {status}: {error}"
+                );
+                drop(http);
+            }
+            for status in [500, 503] {
+                let http = client::fake().with("api.indexnow.org/*", status);
+                let error = client_ok
+                    .submit(&submission)
+                    .await
+                    .expect_err("server error");
+                assert!(matches!(error, Error::Io(_)), "status {status}: {error}");
+                drop(http);
+            }
+
+            let http = client::fake().with("api.indexnow.org/*", client::failed_connection());
+            let error = client_ok
+                .submit(&submission)
+                .await
+                .expect_err("network error");
+            assert!(matches!(error, Error::Io(_)));
+            drop(http);
+        }));
+
+        let transport = LaravelIndexNowTransport::new().timeout(std::time::Duration::from_secs(3));
+        assert_eq!(
+            transport.timeout_duration(),
+            std::time::Duration::from_secs(3)
+        );
+        assert_eq!(
+            LaravelIndexNowTransport::default().timeout_duration(),
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn seo_config_from_env_reads_indexnow_variables() {
+        use laravel_seo::SeoConfig;
+
+        let env = laravel::config::Env::from_iter([
+            ("SEO_INDEXNOW_KEY", "abcdef1234567890"),
+            ("SEO_INDEXNOW_HOST", "example.com"),
+            (
+                "SEO_INDEXNOW_KEY_LOCATION",
+                "https://cdn.example.com/key.txt",
+            ),
+        ]);
+        let config = SeoConfig::from_env(&env);
+        let indexnow = config.indexnow.expect("indexnow config");
+        assert_eq!(indexnow.key, "abcdef1234567890");
+        assert_eq!(indexnow.host, "example.com");
+        assert_eq!(
+            indexnow.key_location.as_deref(),
+            Some("https://cdn.example.com/key.txt")
+        );
+
+        let invalid = laravel::config::Env::from_iter([
+            ("SEO_INDEXNOW_KEY", "short"),
+            ("SEO_INDEXNOW_HOST", "example.com"),
+        ]);
+        assert!(SeoConfig::from_env(&invalid).indexnow.is_none());
+    }
 }

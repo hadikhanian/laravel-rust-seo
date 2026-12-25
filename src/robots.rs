@@ -636,6 +636,13 @@ impl RobotsPolicy {
         &self.agentmaps
     }
 
+    /// The `Content-Signal` configured for the `*` group, when present.
+    pub fn content_signal(&self) -> Option<&ContentSignal> {
+        self.groups
+            .get("*")
+            .and_then(|group| group.rule.content_signal.as_ref())
+    }
+
     /// The configured `Host:` value.
     pub fn host_value(&self) -> Option<&str> {
         self.host.as_deref()

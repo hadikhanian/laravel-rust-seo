@@ -5,7 +5,7 @@
 //! middleware disabled. Applications opt in through
 //! [`OptionalServicesConfig`](crate::config::OptionalServicesConfig).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Inject, Registrar};
@@ -31,17 +31,31 @@ use crate::robots::RobotsRule;
 #[cfg(feature = "agent-skills")]
 use crate::agent_skills::{AgentSkill, AgentSkillsIndex};
 #[cfg(feature = "ard")]
-use crate::ard::ArdCatalog;
-#[cfg(feature = "ard")]
-use crate::ard::ArdEntry;
+use crate::ard::{ArdCatalog, ArdEntry};
 #[cfg(feature = "llms")]
-use crate::llms::{LlmsSection, LlmsTxt};
+use crate::llms::{LlmsSection, LlmsTxt, MarkdownPageResolver};
 #[cfg(feature = "sitemap")]
-use crate::sitemap::{SitemapBuilder, SitemapSource, SitemapUrl};
+use crate::sitemap::{AsyncSitemapSource, SitemapBuilder, SitemapSource, SitemapUrl};
 #[cfg(feature = "webmcp")]
 use crate::webmcp::{WebMcpRegistry, WebMcpTool};
 
 type ConfigMutator = Arc<dyn Fn(&mut SeoConfig) + Send + Sync>;
+
+#[derive(Default)]
+struct RegistryCache {
+    effective_config: OnceLock<(SeoConfig, SeoConfig)>,
+    robots_txt: OnceLock<(SeoConfig, String)>,
+    #[cfg(feature = "ard")]
+    ard_json: OnceLock<(SeoConfig, Result<String, String>)>,
+    #[cfg(feature = "webmcp")]
+    webmcp_json: OnceLock<Result<String, String>>,
+    #[cfg(feature = "agent-skills")]
+    agent_skills_index: OnceLock<Arc<AgentSkillsIndex>>,
+    #[cfg(feature = "llms")]
+    llms_txt: OnceLock<(SeoConfig, String)>,
+    #[cfg(feature = "llms")]
+    llms_full_txt: OnceLock<(SeoConfig, String)>,
+}
 
 /// A collection of registrations contributed by providers, packages, and the
 /// application before requests are served.
@@ -56,6 +70,8 @@ pub struct SeoRegistry {
     robots_expect_sitemaps: Option<bool>,
     #[cfg(feature = "sitemap")]
     sitemap_sources: Vec<Arc<dyn SitemapSource>>,
+    #[cfg(feature = "sitemap")]
+    async_sitemap_sources: Vec<Arc<dyn AsyncSitemapSource>>,
     #[cfg(feature = "sitemap")]
     sitemap_urls: Vec<SitemapUrl>,
     #[cfg(feature = "ard")]
@@ -72,6 +88,9 @@ pub struct SeoRegistry {
     llms_summary: Option<String>,
     #[cfg(feature = "llms")]
     llms_details: Option<String>,
+    #[cfg(feature = "llms")]
+    markdown_resolver: Option<Arc<dyn MarkdownPageResolver>>,
+    cache: Arc<RegistryCache>,
 }
 
 impl std::fmt::Debug for SeoRegistry {
@@ -88,6 +107,18 @@ impl SeoRegistry {
     /// Creates an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Identity of the shared snapshot cache.
+    ///
+    /// Clones share the same cache until one of them mutates; any mutation
+    /// resets the cache so stale snapshots are never reused.
+    pub fn cache_id(&self) -> usize {
+        Arc::as_ptr(&self.cache) as usize
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.cache = Arc::new(RegistryCache::default());
     }
 
     /// Registers a mutation applied to a cloned [`SeoConfig`] for each
@@ -111,12 +142,14 @@ impl SeoRegistry {
         configure: impl Fn(&mut SeoConfig) + Send + Sync + 'static,
     ) -> &mut Self {
         self.config_mutators.push(Arc::new(configure));
+        self.invalidate_cache();
         self
     }
 
     /// Adds or merges a robots rule for a user agent.
     pub fn robots_rule(&mut self, user_agent: impl Into<String>, rule: RobotsRule) -> &mut Self {
         self.robots_rules.push((user_agent.into(), rule));
+        self.invalidate_cache();
         self
     }
 
@@ -137,36 +170,55 @@ impl SeoRegistry {
     /// Registers a `Sitemap:` URL.
     pub fn sitemap(&mut self, url: impl Into<String>) -> &mut Self {
         self.robots_sitemaps.push(url.into());
+        self.invalidate_cache();
         self
     }
 
     /// Registers an `Agentmap:` URL.
     pub fn agentmap(&mut self, url: impl Into<String>) -> &mut Self {
         self.robots_agentmaps.push(url.into());
+        self.invalidate_cache();
         self
     }
 
     /// Sets the `Host:` directive.
     pub fn host(&mut self, host: impl Into<String>) -> &mut Self {
         self.robots_host = Some(host.into());
+        self.invalidate_cache();
         self
     }
 
     /// Appends a robots.txt comment.
     pub fn comment(&mut self, comment: impl Into<String>) -> &mut Self {
         self.robots_comments.push(comment.into());
+        self.invalidate_cache();
         self
     }
 
     /// Marks whether sitemaps are expected for robots advisories.
     pub fn expect_sitemaps(&mut self, expected: bool) -> &mut Self {
         self.robots_expect_sitemaps = Some(expected);
+        self.invalidate_cache();
         self
     }
 
     /// Applies all registered config mutations and robots patches to a clone of
-    /// `base`.
+    /// `base`, caching the result for the first base configuration seen.
     pub fn effective_config(&self, base: &SeoConfig) -> SeoConfig {
+        if let Some((cached_base, effective)) = self.cache.effective_config.get()
+            && cached_base == base
+        {
+            return effective.clone();
+        }
+        let effective = self.effective_config_uncached(base);
+        let _ = self
+            .cache
+            .effective_config
+            .set((base.clone(), effective.clone()));
+        effective
+    }
+
+    fn effective_config_uncached(&self, base: &SeoConfig) -> SeoConfig {
         let mut config = base.clone();
         for mutate in &self.config_mutators {
             mutate(&mut config);
@@ -195,10 +247,23 @@ impl SeoRegistry {
         config
     }
 
+    /// Returns the cached `robots.txt` output for `base`.
+    pub fn robots_txt(&self, base: &SeoConfig) -> String {
+        if let Some((cached_base, value)) = self.cache.robots_txt.get()
+            && cached_base == base
+        {
+            return value.clone();
+        }
+        let value = self.effective_config(base).robots.render();
+        let _ = self.cache.robots_txt.set((base.clone(), value.clone()));
+        value
+    }
+
     /// Registers a sitemap URL source.
     #[cfg(feature = "sitemap")]
     pub fn sitemap_source<S: SitemapSource + 'static>(&mut self, source: S) -> &mut Self {
         self.sitemap_sources.push(Arc::new(source));
+        self.invalidate_cache();
         self
     }
 
@@ -206,6 +271,18 @@ impl SeoRegistry {
     #[cfg(feature = "sitemap")]
     pub fn sitemap_url(&mut self, url: SitemapUrl) -> &mut Self {
         self.sitemap_urls.push(url);
+        self.invalidate_cache();
+        self
+    }
+
+    /// Registers an asynchronous sitemap URL source.
+    #[cfg(feature = "sitemap")]
+    pub fn async_sitemap_source<S: AsyncSitemapSource + 'static>(
+        &mut self,
+        source: S,
+    ) -> &mut Self {
+        self.async_sitemap_sources.push(Arc::new(source));
+        self.invalidate_cache();
         self
     }
 
@@ -222,10 +299,32 @@ impl SeoRegistry {
         builder
     }
 
+    /// Builds a [`SitemapBuilder`] from all sync and async sitemap sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from an [`AsyncSitemapSource`].
+    #[cfg(feature = "sitemap")]
+    pub async fn build_sitemap_async(
+        &self,
+        config: &SeoConfig,
+    ) -> crate::error::Result<SitemapBuilder> {
+        let base_url = config.base_url.clone().unwrap_or_default();
+        let mut builder = self.sitemap_builder(&base_url);
+        for source in &self.async_sitemap_sources {
+            let urls = source.sitemap_urls(&base_url).await?;
+            for url in urls {
+                builder.push(url);
+            }
+        }
+        Ok(builder)
+    }
+
     /// Registers an ARD entry.
     #[cfg(feature = "ard")]
     pub fn ard_entry(&mut self, entry: ArdEntry) -> &mut Self {
         self.ard_entries.push(entry);
+        self.invalidate_cache();
         self
     }
 
@@ -245,6 +344,7 @@ impl SeoRegistry {
     ) -> crate::error::Result<&mut Self> {
         let entry = ArdEntry::try_new(identifier, display_name, entry_type, url)?;
         self.ard_entries.push(entry);
+        self.invalidate_cache();
         Ok(self)
     }
 
@@ -261,6 +361,7 @@ impl SeoRegistry {
         match ArdEntry::try_new(identifier, display_name, entry_type, url) {
             Ok(entry) => {
                 self.ard_entries.push(entry);
+                self.invalidate_cache();
             }
             Err(error) => tracing::warn!(%error, "invalid ARD entry ignored"),
         }
@@ -271,6 +372,7 @@ impl SeoRegistry {
     #[cfg(feature = "agent-skills")]
     pub fn agent_skill(&mut self, skill: AgentSkill) -> &mut Self {
         self.agent_skills.push(skill);
+        self.invalidate_cache();
         self
     }
 
@@ -290,6 +392,7 @@ impl SeoRegistry {
     ) -> crate::error::Result<&mut Self> {
         let skill = AgentSkill::new(name, title, description)?.body(body);
         self.agent_skills.push(skill);
+        self.invalidate_cache();
         Ok(self)
     }
 
@@ -306,26 +409,41 @@ impl SeoRegistry {
         match AgentSkill::new(name, title, description) {
             Ok(skill) => {
                 self.agent_skills.push(skill.body(body));
+                self.invalidate_cache();
             }
             Err(error) => tracing::warn!(%error, "invalid agent skill ignored"),
         }
         self
     }
 
-    /// Builds the merged agent skills index.
+    /// Builds the merged agent skills index, served from the shared snapshot
+    /// cache.
     #[cfg(feature = "agent-skills")]
     pub fn agent_skills_index(&self) -> AgentSkillsIndex {
-        let mut index = AgentSkillsIndex::new();
-        for skill in &self.agent_skills {
-            index.add(skill.clone());
-        }
-        index
+        self.cached_agent_skills_index().as_ref().clone()
+    }
+
+    /// Returns the shared cached agent skills index, including precomputed
+    /// `SKILL.md` bytes and SHA-256 digests.
+    #[cfg(feature = "agent-skills")]
+    pub fn cached_agent_skills_index(&self) -> Arc<AgentSkillsIndex> {
+        self.cache
+            .agent_skills_index
+            .get_or_init(|| {
+                let mut index = AgentSkillsIndex::new();
+                for skill in &self.agent_skills {
+                    index.add(skill.clone());
+                }
+                Arc::new(index)
+            })
+            .clone()
     }
 
     /// Registers a WebMCP tool.
     #[cfg(feature = "webmcp")]
     pub fn webmcp_tool(&mut self, tool: WebMcpTool) -> &mut Self {
         self.webmcp_tools.push(tool);
+        self.invalidate_cache();
         self
     }
 
@@ -344,6 +462,7 @@ impl SeoRegistry {
     ) -> crate::error::Result<&mut Self> {
         let tool = WebMcpTool::try_new(name, description, input_schema)?;
         self.webmcp_tools.push(tool);
+        self.invalidate_cache();
         Ok(self)
     }
 
@@ -359,6 +478,7 @@ impl SeoRegistry {
         match WebMcpTool::try_new(name, description, input_schema) {
             Ok(tool) => {
                 self.webmcp_tools.push(tool);
+                self.invalidate_cache();
             }
             Err(error) => tracing::warn!(%error, "invalid WebMCP tool ignored"),
         }
@@ -368,6 +488,11 @@ impl SeoRegistry {
     /// Builds the merged WebMCP registry.
     #[cfg(feature = "webmcp")]
     pub fn webmcp_registry(&self) -> WebMcpRegistry {
+        self.webmcp_registry_uncached()
+    }
+
+    #[cfg(feature = "webmcp")]
+    fn webmcp_registry_uncached(&self) -> WebMcpRegistry {
         let mut registry = WebMcpRegistry::new();
         for tool in &self.webmcp_tools {
             if let Err(error) = registry.register(tool.clone()) {
@@ -377,10 +502,29 @@ impl SeoRegistry {
         registry
     }
 
+    /// Returns the cached `webmcp.json` manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization error if the manifest cannot be serialized.
+    #[cfg(feature = "webmcp")]
+    pub fn webmcp_json(&self) -> crate::error::Result<String> {
+        let cached = self.cache.webmcp_json.get_or_init(|| {
+            self.webmcp_registry_uncached()
+                .to_json()
+                .map_err(|e| e.to_string())
+        });
+        match cached {
+            Ok(json) => Ok(json.clone()),
+            Err(error) => Err(crate::Error::Serialization(error.clone())),
+        }
+    }
+
     /// Registers an `llms.txt` section.
     #[cfg(feature = "llms")]
     pub fn llms_section(&mut self, section: LlmsSection) -> &mut Self {
         self.llms_sections.push(section);
+        self.invalidate_cache();
         self
     }
 
@@ -388,6 +532,7 @@ impl SeoRegistry {
     #[cfg(feature = "llms")]
     pub fn llms_title(&mut self, title: impl Into<String>) -> &mut Self {
         self.llms_title = Some(title.into());
+        self.invalidate_cache();
         self
     }
 
@@ -395,6 +540,7 @@ impl SeoRegistry {
     #[cfg(feature = "llms")]
     pub fn llms_summary(&mut self, summary: impl Into<String>) -> &mut Self {
         self.llms_summary = Some(summary.into());
+        self.invalidate_cache();
         self
     }
 
@@ -402,7 +548,38 @@ impl SeoRegistry {
     #[cfg(feature = "llms")]
     pub fn llms_details(&mut self, details: impl Into<String>) -> &mut Self {
         self.llms_details = Some(details.into());
+        self.invalidate_cache();
         self
+    }
+
+    /// Registers the [`MarkdownPageResolver`] used by
+    /// [`markdown_for_agents`](crate::llms::markdown_for_agents).
+    #[cfg(feature = "llms")]
+    pub fn markdown_resolver(
+        &mut self,
+        resolver: impl MarkdownPageResolver + 'static,
+    ) -> &mut Self {
+        self.markdown_resolver = Some(Arc::new(resolver));
+        self.invalidate_cache();
+        self
+    }
+
+    /// Resolves registered page Markdown for `path`.
+    #[cfg(feature = "llms")]
+    pub fn markdown_for_path(&self, path: &str) -> Option<String> {
+        self.markdown_resolver
+            .as_ref()
+            .and_then(|resolver| resolver.markdown_for_path(path))
+    }
+
+    /// Whether any `llms.txt` content is configured.
+    #[cfg(feature = "llms")]
+    pub fn has_llms_content(&self, base: &SeoConfig) -> bool {
+        base.llms.is_some()
+            || !self.llms_sections.is_empty()
+            || self.llms_title.is_some()
+            || self.llms_summary.is_some()
+            || self.llms_details.is_some()
     }
 
     /// Builds the effective `llms.txt` document from config and registered
@@ -434,6 +611,32 @@ impl SeoRegistry {
         document
     }
 
+    /// Returns the cached `llms.txt` output.
+    #[cfg(feature = "llms")]
+    pub fn llms_txt_string(&self, base: &SeoConfig) -> String {
+        if let Some((cached_base, value)) = self.cache.llms_txt.get()
+            && cached_base == base
+        {
+            return value.clone();
+        }
+        let value = self.llms_txt(base).render_llms_txt();
+        let _ = self.cache.llms_txt.set((base.clone(), value.clone()));
+        value
+    }
+
+    /// Returns the cached `llms-full.txt` output.
+    #[cfg(feature = "llms")]
+    pub fn llms_full_txt_string(&self, base: &SeoConfig) -> String {
+        if let Some((cached_base, value)) = self.cache.llms_full_txt.get()
+            && cached_base == base
+        {
+            return value.clone();
+        }
+        let value = self.llms_txt(base).render_llms_full_txt();
+        let _ = self.cache.llms_full_txt.set((base.clone(), value.clone()));
+        value
+    }
+
     /// Builds the merged ARD catalog, including auto-registered agent skills
     /// and WebMCP tools when those features are enabled.
     #[cfg(feature = "ard")]
@@ -461,6 +664,33 @@ impl SeoRegistry {
         #[cfg(feature = "webmcp")]
         self.webmcp_registry().register_in_ard(&mut catalog);
         catalog
+    }
+
+    /// Returns the cached `ard.json` / `ai-catalog.json` output.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization error if the catalog cannot be serialized.
+    #[cfg(feature = "ard")]
+    pub fn ard_json(&self, base: &SeoConfig) -> crate::error::Result<String> {
+        if let Some((cached_base, value)) = self.cache.ard_json.get()
+            && cached_base == base
+        {
+            return match value {
+                Ok(json) => Ok(json.clone()),
+                Err(error) => Err(crate::Error::Serialization(error.clone())),
+            };
+        }
+        let effective = self.effective_config(base);
+        let value = self
+            .ard_catalog(&effective)
+            .to_json()
+            .map_err(|error| error.to_string());
+        let _ = self.cache.ard_json.set((base.clone(), value.clone()));
+        match value {
+            Ok(json) => Ok(json),
+            Err(error) => Err(crate::Error::Serialization(error)),
+        }
     }
 }
 
@@ -530,16 +760,24 @@ pub struct ConfiguredSeoServiceProvider {
 
 impl ServiceProvider for SeoServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        let mut seo = SeoConfig::default();
-        if !config.app.name.trim().is_empty() {
-            seo.site_name = config.app.name.clone();
+        let mut seo = SeoConfig::from_env(env);
+        if seo.site_name.trim().is_empty() {
+            seo.site_name = if config.app.name.trim().is_empty() {
+                "Laravel".to_owned()
+            } else {
+                config.app.name.clone()
+            };
         }
-        if let Ok(url) = Url::parse(config.app.url.trim())
+        if seo
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && let Ok(url) = Url::parse(config.app.url.trim())
             && matches!(url.scheme(), "http" | "https")
         {
             seo.base_url = Some(url.origin().ascii_serialization());
         }
-        let _ = env;
         config.set(seo);
     }
 
@@ -750,8 +988,7 @@ fn json_error(error: impl std::fmt::Display) -> Response {
 
 /// `GET /robots.txt`.
 pub async fn robots_txt(config: Inject<SeoConfig>, registry: Inject<SeoRegistry>) -> Response {
-    let effective = registry.effective_config(&config);
-    text_response(effective.robots.render(), "text/plain; charset=utf-8")
+    text_response(registry.robots_txt(&config), "text/plain; charset=utf-8")
 }
 
 /// `GET /sitemap.xml`.
@@ -759,11 +996,14 @@ pub async fn robots_txt(config: Inject<SeoConfig>, registry: Inject<SeoRegistry>
 pub async fn sitemap_xml(config: Inject<SeoConfig>, registry: Inject<SeoRegistry>) -> Response {
     let effective = registry.effective_config(&config);
     let base = effective.base_url.clone().unwrap_or_default();
-    let builder = registry.sitemap_builder(&base);
     let base_index = if base.trim().is_empty() {
         "http://localhost/sitemap.xml".to_owned()
     } else {
         format!("{}/sitemap.xml", base.trim().trim_end_matches('/'))
+    };
+    let builder = match registry.build_sitemap_async(&effective).await {
+        Ok(builder) => builder,
+        Err(error) => return json_error(error),
     };
     match builder.render_chunks(&base_index, "sitemap-{n}.xml") {
         Ok(rendered) => {
@@ -804,10 +1044,11 @@ pub async fn sitemap_chunk(
     } else {
         format!("{}/sitemap.xml", base.trim().trim_end_matches('/'))
     };
-    match registry
-        .sitemap_builder(&base)
-        .render_chunks(&base_index, "sitemap-{n}.xml")
-    {
+    let builder = match registry.build_sitemap_async(&effective).await {
+        Ok(builder) => builder,
+        Err(error) => return json_error(error),
+    };
+    match builder.render_chunks(&base_index, "sitemap-{n}.xml") {
         Ok(rendered) => match rendered
             .files
             .into_iter()
@@ -822,10 +1063,9 @@ pub async fn sitemap_chunk(
 
 #[cfg(feature = "ard")]
 fn ard_response(config: &SeoConfig, registry: &SeoRegistry) -> Response {
-    let effective = registry.effective_config(config);
-    let catalog = registry.ard_catalog(&effective);
-    match catalog.to_http_response() {
-        Ok(response) => response,
+    match registry.ard_json(config) {
+        Ok(json) => text_response(json, "application/json; charset=utf-8")
+            .with_header("access-control-allow-origin", "*"),
         Err(error) => json_error(error),
     }
 }
@@ -845,7 +1085,7 @@ pub async fn ai_catalog_json(config: Inject<SeoConfig>, registry: Inject<SeoRegi
 /// `GET /.well-known/agent-skills/index.json`.
 #[cfg(feature = "agent-skills")]
 pub async fn agent_skills_index(registry: Inject<SeoRegistry>) -> Response {
-    match registry.agent_skills_index().to_http_response() {
+    match registry.cached_agent_skills_index().to_http_response() {
         Ok(response) => response,
         Err(error) => json_error(error),
     }
@@ -862,7 +1102,7 @@ pub async fn agent_skill_markdown(
     if parts.len() != 2 || parts[1] != "SKILL.md" || parts[0].trim().is_empty() {
         return Response::new("Not Found").with_status(StatusCode::NOT_FOUND);
     }
-    match registry.agent_skills_index().markdown(parts[0]) {
+    match registry.cached_agent_skills_index().markdown(parts[0]) {
         Some(markdown) => text_response(markdown, "text/markdown; charset=utf-8"),
         None => Response::new("Not Found").with_status(StatusCode::NOT_FOUND),
     }
@@ -871,8 +1111,8 @@ pub async fn agent_skill_markdown(
 /// `GET /.well-known/webmcp.json`.
 #[cfg(feature = "webmcp")]
 pub async fn webmcp_manifest(registry: Inject<SeoRegistry>) -> Response {
-    match registry.webmcp_registry().to_http_response() {
-        Ok(response) => response,
+    match registry.webmcp_json() {
+        Ok(json) => text_response(json, "application/json; charset=utf-8"),
         Err(error) => json_error(error),
     }
 }
@@ -881,14 +1121,20 @@ pub async fn webmcp_manifest(registry: Inject<SeoRegistry>) -> Response {
 #[cfg(feature = "llms")]
 pub async fn llms_txt(config: Inject<SeoConfig>, registry: Inject<SeoRegistry>) -> Response {
     let effective = registry.effective_config(&config);
-    registry.llms_txt(&effective).llms_txt_response()
+    text_response(
+        registry.llms_txt_string(&effective),
+        "text/plain; charset=utf-8",
+    )
 }
 
 /// `GET /llms-full.txt`.
 #[cfg(feature = "llms")]
 pub async fn llms_full_txt(config: Inject<SeoConfig>, registry: Inject<SeoRegistry>) -> Response {
     let effective = registry.effective_config(&config);
-    registry.llms_txt(&effective).llms_full_txt_response()
+    text_response(
+        registry.llms_full_txt_string(&effective),
+        "text/plain; charset=utf-8",
+    )
 }
 
 /// `GET /{key}.txt` for IndexNow verification.
@@ -920,6 +1166,17 @@ pub async fn seo_http_headers(
         return response;
     }
 
+    let page_headers = if laravel::context::Context::current().is_some() {
+        laravel::context::get_hidden::<Vec<(String, String)>>(
+            crate::render::REQUEST_HEADERS_CONTEXT_KEY,
+        )
+    } else {
+        None
+    };
+    if let Some(headers) = page_headers {
+        return apply_page_headers(response, &headers);
+    }
+
     let effective = registry.effective_config(&config);
     let mut response = response;
 
@@ -949,6 +1206,30 @@ pub async fn seo_http_headers(
         }
     }
 
+    response
+}
+
+fn apply_page_headers(mut response: Response, headers: &[(String, String)]) -> Response {
+    let mut links: Vec<String> = Vec::new();
+    for (name, value) in headers {
+        let name_lower = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name_lower.is_empty() || value.is_empty() {
+            continue;
+        }
+        if name_lower == "link" {
+            if !response.headers().contains_key("link") {
+                links.push(value.to_owned());
+            }
+            continue;
+        }
+        if !response.headers().contains_key(name_lower.as_str()) {
+            response = response.with_header(name_lower.as_str(), value);
+        }
+    }
+    if !links.is_empty() && !response.headers().contains_key("link") {
+        response = response.with_header("link", links.join(", "));
+    }
     response
 }
 

@@ -1110,3 +1110,67 @@ fn higher_layer_media_and_custom_meta_replace_or_merge_as_expected() {
         && tag.media.as_deref() == Some("print")
         && tag.content == "three"));
 }
+
+#[test]
+fn seo_config_from_env_reads_all_documented_variables() {
+    let env = laravel::config::Env::from_iter([
+        ("SEO_SITE_NAME", "Env Site"),
+        ("SEO_BASE_URL", "https://env.example"),
+        ("SEO_TITLE_TEMPLATE", "%s :: Env"),
+        ("SEO_DEFAULT_DESCRIPTION", "Env description"),
+        ("SEO_ROBOTS_PRESET", "block-all-ai"),
+        ("SEO_ENABLE_ROBOTS", "true"),
+        ("SEO_ENABLE_SITEMAP", "1"),
+        ("SEO_ENABLE_ARD", "on"),
+        ("SEO_ENABLE_AGENT_SKILLS", "yes"),
+        ("SEO_ENABLE_WEBMCP", "true"),
+        ("SEO_ENABLE_LLMS", "1"),
+        ("SEO_ENABLE_INDEXNOW", "on"),
+        ("SEO_HTTP_HEADERS", "yes"),
+        ("SEO_USE_WEB_MIDDLEWARE", "true"),
+    ]);
+    let config = SeoConfig::from_env(&env);
+    assert_eq!(config.site_name, "Env Site");
+    assert_eq!(config.base_url.as_deref(), Some("https://env.example"));
+    assert_eq!(
+        config
+            .title_template
+            .as_ref()
+            .map(|template| template.render("About")),
+        Some("About :: Env".to_owned())
+    );
+    assert_eq!(
+        config.default_description.as_deref(),
+        Some("Env description")
+    );
+    assert_eq!(
+        config.robots.preset(),
+        &laravel_seo::RobotsPreset::BlockAllAi
+    );
+    assert!(config.services.robots_route);
+    assert!(config.services.sitemap);
+    assert!(config.services.ard);
+    assert!(config.services.agent_skills);
+    assert!(config.services.webmcp);
+    assert!(config.services.llms);
+    assert!(config.services.indexnow);
+    assert!(config.services.http_headers_middleware);
+    assert!(config.services.use_web_middleware);
+
+    let defaults = SeoConfig::from_env(&laravel::config::Env::default());
+    assert_eq!(defaults.site_name, "");
+    assert_eq!(defaults.base_url, None);
+    assert_eq!(
+        defaults.robots.preset(),
+        &laravel_seo::RobotsPreset::AllowSearchBlockTraining
+    );
+    assert!(!defaults.services.robots_route);
+    assert!(!defaults.services.sitemap);
+    assert!(!defaults.services.ard);
+    assert!(!defaults.services.agent_skills);
+    assert!(!defaults.services.webmcp);
+    assert!(!defaults.services.llms);
+    assert!(!defaults.services.indexnow);
+    assert!(!defaults.services.http_headers_middleware);
+    assert!(!defaults.services.use_web_middleware);
+}
