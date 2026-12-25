@@ -1,0 +1,62 @@
+[workspace]
+members = []
+
+[package]
+name = "laravel-rust-seo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+description = "Two-layer SEO metadata for Laravel for Rust: Meta tags, Open Graph, Twitter/X Cards, JSON-LD @graph, robots.txt AI crawler policy, XML sitemaps, and AI discovery (ARD, Agent Skills, WebMCP, llms.txt, IndexNow)"
+repository = "https://github.com/hadikhanian/laravel-rust-seo"
+documentation = "https://docs.rs/laravel-rust-seo"
+homepage = "https://github.com/hadikhanian/laravel-rust-seo#readme"
+readme = "README.md"
+keywords = ["laravel", "seo", "json-ld", "open-graph", "sitemap"]
+categories = ["web-programming"]
+include = [
+    "src/**",
+    "tests/**",
+    "Cargo.toml",
+    "README.md",
+    "README.fa.md",
+    "CHANGELOG.md",
+    "LICENSE-*",
+]
+
+[lib]
+name = "laravel_seo"
+path = "src/lib.rs"
+
+[features]
+default = []
+sitemap = []
+spatie-sitemap = ["sitemap", "dep:spatie-laravel-sitemap", "dep:chrono"]
+ard = []
+agent-skills = ["dep:sha2", "dep:hex"]
+webmcp = []
+llms = []
+indexnow = []
+ai-discovery = ["ard", "agent-skills", "webmcp", "llms"]
+full = ["sitemap", "ai-discovery", "indexnow"]
+
+[dependencies]
+laravel-rust = { version = "0.5", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+indexmap = { version = "2", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+url = "2"
+sha2 = { version = "0.11", optional = true }
+hex = { version = "0.4", optional = true }
+chrono = { version = "0.4", optional = true, default-features = false, features = ["std"] }
+spatie-laravel-sitemap = { version = "0.1", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dev-dependencies]
+laravel-rust = { version = "0.5", default-features = false, features = ["inertia", "minijinja"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
