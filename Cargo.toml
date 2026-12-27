@@ -3,7 +3,7 @@ members = []
 
 [package]
 name = "laravel-rust-seo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -41,7 +41,7 @@ ai-discovery = ["ard", "agent-skills", "webmcp", "llms"]
 full = ["sitemap", "ai-discovery", "indexnow"]
 
 [dependencies]
-laravel-rust = { version = "0.5", default-features = false }
+laravel-rust = { version = "0.7", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 indexmap = { version = "2", features = ["serde"] }
@@ -57,6 +57,6 @@ spatie-laravel-sitemap = { version = "0.1", optional = true }
 all-features = true
 
 [dev-dependencies]
-laravel-rust = { version = "0.5", default-features = false, features = ["inertia", "minijinja"] }
+laravel-rust = { version = "0.7", default-features = false, features = ["inertia", "minijinja"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

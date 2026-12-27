@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.3.0 — 2026-12-27
+
+### Changed
+
+- Updated for `laravel-rust` 0.7 compatibility.
+- `LaravelIndexNowTransport` sends requests through a shared `Client` that never follows redirects and never retries; `3xx` responses are rejected explicitly with `Error::Validation` so the submission key cannot leak to a redirect target.
+- SEO endpoint failures now log the real error through `tracing::error!` and return a generic `500 Internal Server Error` body without internal error details.
+
 ## 0.2.0 — 2026-12-25
 
 ### Added

@@ -376,11 +376,23 @@ impl IndexNowTransport for IndexNowFake {
 /// The default `LaravelIndexNowTransport` timeout.
 const DEFAULT_INDEXNOW_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Shared client for IndexNow submissions: never follows redirects, so the
+/// submission key never reaches a redirect target, and never retries.
+static INDEXNOW_CLIENT: std::sync::LazyLock<laravel::http::client::Client> =
+    std::sync::LazyLock::new(|| {
+        laravel::http::client::Client::new().configure_transport(|transport| {
+            transport
+                .redirect(laravel::http::client::reqwest::redirect::Policy::none())
+                .retry(laravel::http::client::reqwest::retry::never())
+        })
+    });
+
 /// A [`IndexNowTransport`] backed by `laravel::http::client`.
 ///
 /// Bulk submissions use `POST` with the JSON payload; single submissions use
 /// `GET` with the built single-URL request. `200` and `202` responses are
 /// treated as success, validation statuses (`400`, `403`, `422`) return
+/// [`Error::Validation`], redirects (`3xx`) are never followed and return
 /// [`Error::Validation`], and server errors (`5xx`), timeouts, and network
 /// failures return [`Error::Io`].
 #[derive(Debug, Clone)]
@@ -416,7 +428,8 @@ impl LaravelIndexNowTransport {
 
 impl IndexNowTransport for LaravelIndexNowTransport {
     async fn submit(&self, submission: &IndexNowSubmission) -> Result<IndexNowResponse> {
-        let response = laravel::http::client::post(submission.endpoint.as_str())
+        let response = INDEXNOW_CLIENT
+            .post(submission.endpoint.as_str())
             .timeout(laravel::time::ExactDuration::from(self.timeout))
             .json(submission)
             .await
@@ -427,7 +440,8 @@ impl IndexNowTransport for LaravelIndexNowTransport {
     }
 
     async fn submit_single(&self, _url: &str, request_url: &str) -> Result<IndexNowResponse> {
-        let response = laravel::http::client::get(request_url)
+        let response = INDEXNOW_CLIENT
+            .get(request_url)
             .timeout(laravel::time::ExactDuration::from(self.timeout))
             .await
             .map_err(map_indexnow_client_error)?;
@@ -463,6 +477,10 @@ fn map_indexnow_status(status: u16, body: String) -> Result<IndexNowResponse> {
             status,
             body: (!body.trim().is_empty()).then_some(body),
         }),
+        300..=399 => Err(Error::Validation(format!(
+            "IndexNow redirect status {status} was not followed{}",
+            summary()
+        ))),
         400 | 403 | 422 => Err(Error::Validation(format!(
             "IndexNow rejected the request with status {status}{}",
             summary()

@@ -1310,6 +1310,44 @@ fn sitemap_route_awaits_async_sitemap_sources() {
     });
 }
 
+#[cfg(feature = "sitemap")]
+struct FailingAsyncRouteSource;
+
+#[cfg(feature = "sitemap")]
+impl laravel_seo::AsyncSitemapSource for FailingAsyncRouteSource {
+    fn sitemap_urls<'a>(
+        &'a self,
+        _base_url: &'a str,
+    ) -> laravel_seo::BoxFuture<'a, laravel_seo::Result<Vec<laravel_seo::SitemapUrl>>> {
+        Box::pin(async {
+            Err(laravel_seo::Error::Validation(
+                "internal-secret-token-42".to_owned(),
+            ))
+        })
+    }
+}
+
+#[cfg(feature = "sitemap")]
+#[test]
+fn endpoint_errors_return_generic_500_without_internal_details() {
+    laravel::testing::__run(async {
+        let app = builder(env!("CARGO_MANIFEST_DIR"))
+            .with_config(|config, _| {
+                config.section_mut::<SeoConfig>().services.sitemap = true;
+            })
+            .with_services(|app| {
+                app.seo().async_sitemap_source(FailingAsyncRouteSource);
+            })
+            .create();
+        let response = app.get("/sitemap.xml").await;
+        response.assert_status(500);
+        let body = response.text();
+        assert_eq!(body, "Internal Server Error");
+        assert!(!body.contains("internal-secret-token-42"));
+        assert!(!body.contains("SEO error"));
+    });
+}
+
 #[cfg(feature = "llms")]
 async fn markdown_docs_handler() -> &'static str {
     "plain docs"

@@ -983,7 +983,8 @@ fn text_response(body: impl Into<String>, content_type: &'static str) -> Respons
     feature = "webmcp"
 ))]
 fn json_error(error: impl std::fmt::Display) -> Response {
-    Response::new(format!("SEO error: {error}")).with_status(StatusCode::INTERNAL_SERVER_ERROR)
+    tracing::error!(%error, "SEO endpoint failed");
+    Response::new("Internal Server Error").with_status(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// `GET /robots.txt`.

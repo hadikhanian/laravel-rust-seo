@@ -894,6 +894,22 @@ mod indexnow_tests {
                 );
                 drop(http);
             }
+            for status in [301, 302, 303, 307, 308] {
+                let http = client::fake().with("api.indexnow.org/*", status);
+                let error = client_ok
+                    .submit(&submission)
+                    .await
+                    .expect_err("redirect error");
+                assert!(
+                    matches!(error, Error::Validation(_)),
+                    "status {status}: {error}"
+                );
+                assert!(
+                    error.to_string().contains("redirect"),
+                    "status {status}: {error}"
+                );
+                drop(http);
+            }
             for status in [500, 503] {
                 let http = client::fake().with("api.indexnow.org/*", status);
                 let error = client_ok
@@ -922,6 +938,95 @@ mod indexnow_tests {
             LaravelIndexNowTransport::default().timeout_duration(),
             std::time::Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn laravel_indexnow_transport_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use laravel::Application;
+        use laravel::config::Env;
+        use laravel_seo::{IndexNowTransport, LaravelIndexNowTransport};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (count_tx, count_rx) = mpsc::channel::<usize>();
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nonblocking");
+            let mut connections = 0usize;
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        connections += 1;
+                        stream.set_nonblocking(false).expect("blocking");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .expect("read timeout");
+                        let mut buffer = [0u8; 4096];
+                        let _ = stream.read(&mut buffer);
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if done_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = count_tx.send(connections);
+        });
+
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .create();
+        laravel::testing::__run(app.scope(async || {
+            let config = IndexNowConfig::try_new("abcdef1234567890", "example.com")
+                .expect("config")
+                .endpoint(format!("http://127.0.0.1:{port}/indexnow"));
+            let submission = config
+                .submission(["https://example.com/a"])
+                .expect("submission");
+
+            let transport = LaravelIndexNowTransport::new();
+            let error = transport
+                .submit(&submission)
+                .await
+                .expect_err("redirect must fail");
+            assert!(
+                matches!(error, Error::Validation(_)),
+                "unexpected error: {error}"
+            );
+            assert!(error.to_string().contains("redirect"), "{error}");
+
+            let request_url = IndexNowSubmission::single_get_url(&config, "https://example.com/a")
+                .expect("single request url");
+            let error = transport
+                .submit_single("https://example.com/a", &request_url)
+                .await
+                .expect_err("redirect must fail");
+            assert!(
+                matches!(error, Error::Validation(_)),
+                "unexpected error: {error}"
+            );
+            assert!(error.to_string().contains("redirect"), "{error}");
+        }));
+
+        done_tx.send(()).expect("signal server");
+        let connections = count_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server result");
+        server.join().expect("server thread");
+        assert_eq!(connections, 2, "redirect targets must never be requested");
     }
 
     #[test]
